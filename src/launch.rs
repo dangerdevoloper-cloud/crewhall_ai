@@ -606,9 +606,12 @@ pub(crate) fn answer_permission_with(ctx: &Ctx, t: &Tools, who: &str, allow: boo
     Ok(())
 }
 
-/// Claude Code's permission dialog: the "proceed" question, or the numbered list with the cursor on `1. Yes`.
+/// Claude Code's permission dialog: a dialog on screen (not the question quoted above a free input line) with the
+/// "proceed" question, or the numbered list with the cursor on `1. Yes`.
 fn asks_permission(screen: &str) -> bool {
-    screen.contains("Do you want to proceed?") || screen.lines().filter_map(cursor).any(|c| c.starts_with("1. Yes"))
+    classify(screen) == Screen::Dialog
+        && (screen.contains("Do you want to proceed?")
+            || screen.lines().filter_map(cursor).any(|c| c.starts_with("1. Yes")))
 }
 
 /// `claude logs` is the raw terminal stream: drop escape sequences and carriage returns.
@@ -1227,7 +1230,9 @@ mod tests {
     fn a_permission_dialog_is_told_apart_from_other_screens() {
         assert!(asks_permission(PERMISSION));
         assert!(asks_permission(EDIT_PERMISSION));
-        for plain in [HISTORY, SUGGESTION, STARTING, SHELL_PROMPT, TRUST_NO] {
+        // The question quoted in the conversation above a free input line is not a dialog.
+        let quoted = format!("● The page asks \"Do you want to proceed?\"\n{HISTORY}");
+        for plain in [HISTORY, SUGGESTION, STARTING, SHELL_PROMPT, TRUST_NO, &quoted] {
             assert!(!asks_permission(plain), "{plain}");
         }
     }
