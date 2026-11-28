@@ -29,7 +29,7 @@
     const r = await fetch(path, opt);
     let data = null;
     try { data = await r.json(); } catch { /* an empty body */ }
-    if (!r.ok) throw new Error((data && data.error) || `${r.status} ${r.statusText}`);
+    if (!r.ok) throw Object.assign(new Error((data && data.error) || `${r.status} ${r.statusText}`), { status: r.status });
     return data;
   }
   const get = (path) => api('GET', path);
@@ -108,7 +108,8 @@
     const n = { busy: 0, waiting: 0, limit: 0, idle: 0 };
     workers().forEach((w) => { n[w.state in n ? w.state : 'idle']++; });
     setHTML($('sum'), [['s-working', n.busy, 'working'], ['s-waiting', n.waiting, 'waiting'], ['s-error', n.limit, 'limit'], ['s-idle', n.idle, 'idle']]
-      .map(([c, v, l]) => `<span class="${c}"><span class="dot ${c}"></span>${v} ${l}</span>`).join(''));
+      // The idle label is muted: the idle colour is below 4.5:1 as text on Ivory, so only its dot carries it.
+      .map(([c, v, l]) => `<span class="${c === 's-idle' ? 'lbl-idle' : c}"><span class="dot ${c}"></span>${v} ${l}</span>`).join(''));
     const need = r ? r.waiting.length : 0;
     $('tab-need').hidden = !need;
     $('tab-need').textContent = `● ${need} needs you`;
@@ -311,7 +312,7 @@
     await Promise.all(visiblePanes().map(async (w) => {
       let html;
       try {
-        const { text } = await get(`/api/pane?worker=${encodeURIComponent(w.id)}&lines=200`);
+        const { text } = await get(`/api/pane?worker=${encodeURIComponent(w.id)}`);
         html = paneLines(text || '');
       } catch {
         html = '<div class="ln k-err"><span class="g">✕</span><span class="t">not running</span></div>';
@@ -564,7 +565,13 @@
       act(async () => { await post('/api/inbox/send', { from: 'owner', to: 'conductor', kind: 'note', body }); t.value = ''; await refresh(); });
     } else if (t.dataset.say && t.value.trim()) {
       const worker = t.dataset.say, text = t.value.trim();
-      act(async () => { await post('/api/say', { worker, text }); t.value = ''; S.drafts[worker] = ''; await pollPanes(); }, `Sent to ${nameOf(worker)}`);
+      act(async () => {
+        // 409: the worker has no live session.
+        try { await post('/api/say', { worker, text }); } catch (e) { throw e.status === 409 ? new Error(`${nameOf(worker)} is not running`) : e; }
+        t.value = '';
+        S.drafts[worker] = '';
+        await pollPanes();
+      }, `Sent to ${nameOf(worker)}`);
     } else if (t.id === 'nsearch') {
       e.preventDefault();
       act(() => search(t.value));

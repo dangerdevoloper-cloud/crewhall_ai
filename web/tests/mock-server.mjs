@@ -1,5 +1,5 @@
-// A stand-in for `crewhall notepad` (R8): serves the three page files and canned API JSON shaped exactly as the
-// R8 brief and src/report.rs / src/model.rs serialise it. Every POST and PUT is recorded for the tests.
+// A stand-in for `crewhall notepad` (R8): serves the three page files and canned API JSON shaped exactly as
+// src/web.rs, src/report.rs and src/model.rs serialise it (bodies, `{ ok: true }`, 400/404/409 with `{ error }`). Every POST and PUT is recorded for the tests.
 // Test-only routes: GET /__posts (the record), POST /__reset { gate: "red"|"green", frozen: bool }.
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -179,9 +179,10 @@ const server = http.createServer(async (req, res) => {
     case 'GET /api/report': return send(res, 200, report());
     case 'GET /api/files': return send(res, 200, files());
     case 'GET /api/file': return S.texts[q('path')] === undefined ? send(res, 404, { error: `no file ${q('path')}` }) : send(res, 200, fileView(q('path')));
-    case 'PUT /api/file': S.texts[q('path')] = b.text; return send(res, 200, { ok: true });
+    case 'PUT /api/file': S.texts[q('path')] = b.text; return send(res, 200, { path: q('path') });
     case 'GET /api/search': {
       const needle = q('q').toLowerCase();
+      if (!needle) return send(res, 400, { error: 'missing query parameter q' });
       const hits = [];
       for (const f of Object.keys(S.texts).sort()) S.texts[f].split('\n').forEach((t, i) => { if (needle && t.toLowerCase().includes(needle)) hits.push({ path: f, line: i + 1, text: t }); });
       return send(res, 200, hits.slice(0, 200));
@@ -191,7 +192,7 @@ const server = http.createServer(async (req, res) => {
       const d = S.decisions.find((x) => x.id === b.id);
       if (!d) return send(res, 404, { error: `no decision ${b.id}` });
       d.status = 'confirmed';
-      return send(res, 200, d);
+      return send(res, 200, { ok: true });
     }
     case 'GET /api/inbox': {
       const r = q('for');
@@ -222,19 +223,20 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
     case 'POST /api/gate':
+      if (!(b.tasks || []).length) return send(res, 409, { error: 'no accepted task to gate' });
       S.gate = gateResult(true, S.tasks.filter((t) => (b.tasks || []).includes(t.id)));
       return send(res, 200, S.gate);
     case 'POST /api/merge':
       if (!S.gate || !S.gate.green || S.frozen) return send(res, 409, { error: 'the gate is not green' });
       S.tasks.forEach((t) => { if (S.gate.tips.some((x) => x.task === t.id)) t.state = 'merged'; });
-      return send(res, 200, { merged: S.gate.merged });
+      return send(res, 200, { ok: true });
     case 'POST /api/mode':
       if (b.mode !== 'ask' && b.mode !== 'auto') return send(res, 400, { error: 'mode must be ask or auto' });
       S.mode = b.mode;
       return send(res, 200, { mode: S.mode });
     case 'GET /api/pane':
       return PANES[q('worker')] ? send(res, 200, { text: PANES[q('worker')] }) : send(res, 409, { error: `${q('worker')} has no live session` });
-    case 'POST /api/say': return send(res, 200, { ok: true });
+    case 'POST /api/say': return PANES[b.worker] ? send(res, 200, { ok: true }) : send(res, 409, { error: `${b.worker} has no live session` });
     default: return send(res, 404, { error: `no route ${route}` });
   }
 });

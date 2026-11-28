@@ -2,7 +2,7 @@
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { test, expect } from './fixtures.mjs';
+import { test, expect, live } from './fixtures.mjs';
 
 const DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'screens');
 const WIDTHS = [1280, 1440, 390];
@@ -26,6 +26,7 @@ async function prepare(page, tab) {
   if (tab === 'Inbox') await expect(page.locator('.msg').first()).toBeVisible();
 }
 
+test.skip(live, 'the screens show the mock server\'s canned data');
 test.describe.configure({ mode: 'serial' });
 
 for (const theme of THEMES) {

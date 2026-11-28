@@ -1,4 +1,6 @@
-import { test, expect, calls } from './fixtures.mjs';
+import { test, expect, calls, live } from './fixtures.mjs';
+
+test.skip(live, 'these specs read the mock server\'s canned data');
 
 const queue = (page) => page.getByRole('region', { name: 'Needs you' });
 const gate = (page) => page.getByRole('region', { name: 'Gate' });

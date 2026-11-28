@@ -1,0 +1,59 @@
+// Checks that hold on any server, mock or a real `crewhall notepad` (CREWHALL_URL): they assume no canned data.
+import { test, expect } from './fixtures.mjs';
+
+const TABS = ['Conductor', 'Workers', 'Notes', 'Decisions', 'Tracker', 'Inbox'];
+
+test('every tab renders from the API without a script error', async ({ page, request }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  const report = await (await request.get('/api/report')).json();
+  await expect(page.locator('#tab-workers')).toHaveText(String(report.workers.length));
+  await expect(page.getByRole('region', { name: 'Workers' }).locator('.wcard')).toHaveCount(report.workers.length);
+  await expect(page.getByRole('region', { name: 'Gate' })).toContainText(report.last_gate ? (report.last_gate.green ? 'green' : 'red') : 'not run');
+  for (const tab of TABS) {
+    await page.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: new RegExp(tab) }).click();
+    await expect(page.locator('#title')).toHaveText(tab);
+  }
+  await page.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: /Workers/ }).click();
+  await expect(page.locator('.wp')).toHaveCount(report.workers.length);
+  for (const w of report.workers) {
+    const pane = await request.get(`/api/pane?worker=${w.id}`);
+    if (!pane.ok()) await expect(page.getByRole('region', { name: `${w.name} terminal` })).toContainText('not running');
+  }
+  const decisions = await (await request.get('/api/decisions')).json();
+  await page.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: /Decisions/ }).click();
+  await expect(page.locator('.drow')).toHaveCount(decisions.length);
+  await page.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: /Tracker/ }).click();
+  await expect(page.locator('.bcol')).toHaveCount(5);
+  expect(errors).toEqual([]);
+});
+
+test('the mode switch round-trips through the server', async ({ page, request }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Conductor decides' }).click();
+  await expect(page.locator('#queue-title')).toHaveText('Only you');
+  expect((await (await request.get('/api/report')).json()).settings.mode).toBe('auto');
+  await page.getByRole('button', { name: 'Ask me' }).click();
+  await expect(page.locator('#queue-title')).toHaveText('Needs you');
+  expect((await (await request.get('/api/report')).json()).settings.mode).toBe('ask');
+});
+
+test('a note saves, renders, and its wikilink and backlink work', async ({ page, request }) => {
+  const put = (path, text) => request.put(`/api/file?path=${encodeURIComponent(path)}`, { headers: { 'X-Crewhall': '1' }, data: { text } });
+  expect((await put('r9-live-a.md', '# Live A\n\nGo to [[r9-live-b]].\n')).ok()).toBe(true);
+  expect((await put('r9-live-b.md', '# Live B\n')).ok()).toBe(true);
+  await page.goto('/#note=r9-live-a.md');
+  const preview = page.getByRole('region', { name: 'Preview' });
+  await expect(preview.locator('h1')).toHaveText('Live A');
+  await preview.getByRole('link', { name: 'r9-live-b' }).click();
+  await expect(page.locator('#npath')).toHaveText('r9-live-b.md');
+  await expect(page.getByRole('region', { name: 'Backlinks' })).toContainText('r9-live-a.md');
+  await page.getByLabel('Note text').fill('# Live B\n\nSaved by the page.\n');
+  await page.getByLabel('Note text').press('Control+s');
+  await expect(preview).toContainText('Saved by the page.');
+  expect((await (await request.get('/api/file?path=r9-live-b.md')).json()).text).toBe('# Live B\n\nSaved by the page.\n');
+  await page.getByLabel('Search notes').fill('Saved by the page');
+  await page.getByLabel('Search notes').press('Enter');
+  await expect(page.getByRole('navigation', { name: 'Files' }).getByRole('button', { name: /r9-live-b\.md:3/ })).toBeVisible();
+});

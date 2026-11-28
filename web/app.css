@@ -182,6 +182,8 @@ html,body{margin:0;background:var(--canvas)}
 .tfile:hover{background:var(--s3);color:var(--ink)}
 .tfile.on{background:var(--wash);color:var(--gold)}
 .tfile .hl{display:block;color:var(--faint);font-size:11.5px}
+.tfile:hover .hl{color:var(--muted)}
+.sum .lbl-idle{color:var(--muted)}
 .nedit{display:flex;flex-direction:column}
 .npath{font:500 12.5px/16px var(--monof);color:var(--ink);overflow-wrap:anywhere}
 .dirty{font:500 11px/1 var(--monof);color:var(--waiting)}

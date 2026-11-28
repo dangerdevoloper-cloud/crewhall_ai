@@ -1,4 +1,6 @@
-import { test, expect, calls } from './fixtures.mjs';
+import { test, expect, calls, live } from './fixtures.mjs';
+
+test.skip(live, 'these specs read the mock server\'s canned data');
 
 const open = async (page, tab) => {
   await page.goto('/');
@@ -18,6 +20,12 @@ test('Workers: one pane per worker, live text, "not running" on an error, say an
   await ava.getByLabel('Message Ava').press('Enter');
   await expect.poll(async () => (await calls(request, '/api/say')).map((c) => c.body)).toEqual([{ worker: 'ava', text: 'Hand over when the gate is green' }]);
   await expect(ava.getByLabel('Message Ava')).toHaveValue('');
+
+  const kate = page.getByRole('region', { name: 'Kate terminal' });
+  await kate.getByLabel('Message Kate').fill('Are you there?');
+  await kate.getByLabel('Message Kate').press('Enter');
+  await expect(page.locator('.toast')).toContainText('Kate is not running');
+  await expect(kate.getByLabel('Message Kate')).toHaveValue('Are you there?');
 
   await ava.getByRole('button', { name: 'Zoom Ava' }).click();
   await expect(panes).toHaveCount(1);
