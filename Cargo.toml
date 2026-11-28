@@ -1,0 +1,23 @@
+[package]
+name = "crewhall"
+version = "0.1.0"
+edition = "2024"
+description = "Turn one Claude Code session into the conductor of a crew of worker sessions, with the working rules built in."
+rust-version = "1.89"
+
+[[bin]]
+name = "crewhall"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+globset = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
