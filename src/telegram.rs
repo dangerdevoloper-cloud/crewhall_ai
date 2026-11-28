@@ -34,9 +34,15 @@ pub fn notify(ctx: &Ctx, text: &str) -> Result<()> {
 }
 
 pub fn run(ctx: &Ctx, c: &TelegramCmd) -> Result<()> {
+    run_with(ctx, c, &api_base())
+}
+
+/// `run` with the API base passed in. `Run` with a `chat_id` never returns; without one it returns after the
+/// first `/start`.
+fn run_with(ctx: &Ctx, c: &TelegramCmd, base: &str) -> Result<()> {
     let path = config_path(ctx);
     let cfg = load_config(&path)?;
-    let api = Api::new(&api_base(), &cfg.token);
+    let api = Api::new(base, &cfg.token);
     match c {
         TelegramCmd::Test => {
             let chat = require_chat(&cfg)?;
@@ -246,17 +252,22 @@ fn serve(ctx: &Ctx, api: &Api, chat: i64) -> Result<()> {
     println!("Telegram bot running for chat {chat}; stop it with Ctrl-C.");
     let mut last_push: Option<Instant> = None;
     loop {
-        if last_push.is_none_or(|t| t.elapsed() >= PUSH_EVERY) {
-            if let Err(e) = push_new(ctx, api, chat) {
-                eprintln!("crewhall: telegram push: {e:#}");
-            }
-            last_push = Some(Instant::now());
-        }
-        if let Err(e) = poll_once(ctx, api, chat, POLL_SECS) {
+        if let Err(e) = round(ctx, api, chat, &mut last_push, POLL_SECS) {
             eprintln!("crewhall: telegram: {e:#}");
             std::thread::sleep(Duration::from_secs(5));
         }
     }
+}
+
+/// One round of the loop: push new items when `PUSH_EVERY` has passed since the last push, then one poll.
+fn round(ctx: &Ctx, api: &Api, chat: i64, last_push: &mut Option<Instant>, timeout: u64) -> Result<()> {
+    if last_push.is_none_or(|t| t.elapsed() >= PUSH_EVERY) {
+        if let Err(e) = push_new(ctx, api, chat) {
+            eprintln!("crewhall: telegram push: {e:#}");
+        }
+        *last_push = Some(Instant::now());
+    }
+    poll_once(ctx, api, chat, timeout)
 }
 
 fn get_updates(ctx: &Ctx, api: &Api, timeout: u64) -> Result<Vec<Value>> {
@@ -592,14 +603,75 @@ mod tests {
     }
 
     fn write_config(ctx: &Ctx, mode: u32) {
+        write_config_for(ctx, mode, Some(OWNER));
+    }
+
+    fn write_config_for(ctx: &Ctx, mode: u32, chat: Option<i64>) {
         std::fs::create_dir_all(&ctx.config_home).unwrap();
         let p = config_path(ctx);
-        std::fs::write(&p, format!("token = \"{TOKEN}\"\nchat_id = {OWNER}\n")).unwrap();
+        let chat = chat.map(|c| format!("chat_id = {c}\n")).unwrap_or_default();
+        std::fs::write(&p, format!("token = \"{TOKEN}\"\n{chat}")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     fn text_from(chat: i64, id: i64, text: &str) -> Value {
         json!({"update_id": id, "message": {"message_id": id, "chat": {"id": chat}, "text": text}})
+    }
+
+    /// The owner pressing an inline button.
+    fn press(id: i64, data: &str) -> Value {
+        press_in(OWNER, id, data)
+    }
+
+    fn press_in(chat: i64, id: i64, data: &str) -> Value {
+        json!({"update_id": id, "callback_query": {
+            "id": format!("cb{id}"), "from": {"id": chat}, "data": data,
+            "message": {"message_id": id, "chat": {"id": chat}}}})
+    }
+
+    fn add_task(ctx: &Ctx, id: &str, title: &str, state: TaskState) {
+        core::update_tasks(ctx, |t| {
+            t.tasks.push(Task {
+                id: id.into(),
+                title: title.into(),
+                worker: "ava".into(),
+                branch: format!("feat/{}", id.to_lowercase()),
+                worktree: "/tmp/x".into(),
+                brief: format!("crew/briefs/{}.md", id.to_lowercase()),
+                state,
+                sha: Some("abc123".into()),
+                created: crate::ctx::now(),
+                updated: crate::ctx::now(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A task handed over by Ava, with its hand-over message in the conductor's inbox.
+    fn handed_over(ctx: &Ctx, id: &str) {
+        add_worker(ctx, "Ava");
+        add_task(ctx, id, "Demo", TaskState::HandedOver);
+        let mut m = msg(
+            "ava",
+            "conductor",
+            MessageKind::Handover,
+            &format!("{id} verified at abc123"),
+        );
+        m.task = Some(id.into());
+        core::post(ctx, m).unwrap();
+    }
+
+    fn task_state(ctx: &Ctx, id: &str) -> TaskState {
+        let mut t = core::load_tasks(ctx).unwrap();
+        core::find_task(&mut t, id).unwrap().state
+    }
+
+    fn texts(fake: &Fake) -> Vec<String> {
+        fake.sent()
+            .iter()
+            .map(|b| b["text"].as_str().unwrap().to_string())
+            .collect()
     }
 
     fn msg(from: &str, to: &str, kind: MessageKind, body: &str) -> Message {
@@ -654,22 +726,7 @@ mod tests {
         let e = env();
         add_worker(&e.ctx, "Ava");
         core::write_state(&e.ctx, "ava", RunState::Busy, "UserPromptSubmit", None).unwrap();
-        core::update_tasks(&e.ctx, |t| {
-            t.tasks.push(Task {
-                id: "R7".into(),
-                title: "Telegram bot".into(),
-                worker: "ava".into(),
-                branch: "feat/r7-telegram".into(),
-                worktree: "/tmp/x".into(),
-                brief: "crew/briefs/r7-telegram.md".into(),
-                state: TaskState::Running,
-                sha: None,
-                created: crate::ctx::now(),
-                updated: crate::ctx::now(),
-            });
-            Ok(())
-        })
-        .unwrap();
+        add_task(&e.ctx, "R7", "Telegram bot", TaskState::Running);
         let fake = Fake::start(
             json!([text_from(99, 1, "/status"), text_from(OWNER, 2, "/status")]),
             None,
@@ -697,12 +754,7 @@ mod tests {
             msg("ava", "owner", MessageKind::OwnerOnly, "push to main\nmore"),
         )
         .unwrap();
-        let fake = Fake::start(
-            json!([{"update_id": 5, "callback_query": {
-                "id": "cb1", "from": {"id": OWNER}, "data": format!("decline:{id}"),
-                "message": {"message_id": 9, "chat": {"id": OWNER}}}}]),
-            None,
-        );
+        let fake = Fake::start(json!([press(5, &format!("decline:{id}"))]), None);
         poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
 
         let told = messages_for(&e.ctx, "ava", true).unwrap();
@@ -745,6 +797,205 @@ mod tests {
 
         assert_eq!(messages_for(&e.ctx, "conductor", true).unwrap().len(), 2);
         assert_eq!(load_state(&e.ctx).unwrap().offset, 3);
+    }
+
+    #[test]
+    fn a_round_pushes_only_when_the_push_is_due_and_polls_every_time() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
+        let fake = Fake::start(json!([]), None);
+        let api = fake.api();
+        let mut last = None;
+        round(&e.ctx, &api, OWNER, &mut last, 0).unwrap();
+        assert_eq!(texts(&fake), vec!["Only you · ava (R1): push to main"]);
+
+        let mut alert = msg("crewhall", "owner", MessageKind::Alert, "main is red");
+        alert.task = None;
+        core::post(&e.ctx, alert).unwrap();
+        round(&e.ctx, &api, OWNER, &mut last, 0).unwrap();
+        assert_eq!(fake.sent().len(), 1, "the push is not due yet");
+
+        last = Instant::now().checked_sub(PUSH_EVERY);
+        round(&e.ctx, &api, OWNER, &mut last, 0).unwrap();
+        assert_eq!(texts(&fake)[1], "Alert · crewhall: main is red");
+        assert_eq!(fake.sent().len(), 2);
+        let polls = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m, _)| m == "getUpdates")
+            .count();
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn without_a_chat_id_the_first_start_gives_the_chat_id_and_nothing_is_answered() {
+        let e = env();
+        write_config_for(&e.ctx, 0o600, None);
+        let fake = Fake::start(json!([text_from(99, 1, "hello"), text_from(77, 2, "/start")]), None);
+        assert_eq!(first_start(&e.ctx, &fake.api()).unwrap(), Some(77));
+        assert!(fake.sent().is_empty());
+        assert_eq!(load_state(&e.ctx).unwrap().offset, 3);
+
+        // The command itself returns after the first /start, reading from the saved offset.
+        let fake = Fake::start(json!([text_from(77, 3, "/start")]), None);
+        run_with(&e.ctx, &TelegramCmd::Run, &fake.base).unwrap();
+        assert!(fake.sent().is_empty());
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls[0].1, "getUpdates");
+        assert_eq!(calls[0].2["offset"], json!(3));
+    }
+
+    #[test]
+    fn telegram_test_sends_the_connected_line_to_the_owner() {
+        let e = env();
+        write_config(&e.ctx, 0o600);
+        let fake = Fake::start(json!([]), None);
+        run_with(&e.ctx, &TelegramCmd::Test, &fake.base).unwrap();
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["chat_id"], json!(OWNER));
+        assert_eq!(sent[0]["text"], json!("Crewhall is connected to repo."));
+
+        write_config_for(&e.ctx, 0o600, None);
+        let err = run_with(&e.ctx, &TelegramCmd::Test, &fake.base).err().unwrap();
+        assert!(format!("{err:#}").contains("no chat_id"), "{err:#}");
+        assert_eq!(fake.sent().len(), 1);
+    }
+
+    #[test]
+    fn summary_lists_merged_today_open_and_waiting() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        add_task(&e.ctx, "R1", "Login page", TaskState::Merged);
+        add_task(&e.ctx, "R2", "Telegram bot", TaskState::Running);
+        core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
+        let fake = Fake::start(json!([text_from(OWNER, 1, "/summary")]), None);
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        assert_eq!(
+            texts(&fake),
+            vec!["Merged today: R1 Login page\nOpen: R2 Telegram bot\nWaiting for you: 1"]
+        );
+    }
+
+    #[test]
+    fn waiting_sends_each_item_with_its_buttons() {
+        let e = env();
+        handed_over(&e.ctx, "R2");
+        let id = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
+        let fake = Fake::start(json!([text_from(OWNER, 1, "/waiting")]), None);
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let find = |start: &str| {
+            sent.iter()
+                .find(|b| b["text"].as_str().unwrap().starts_with(start))
+                .unwrap_or_else(|| panic!("no message starting {start:?} in {sent:?}"))
+                .clone()
+        };
+        let row = |b: &Value, i: usize| {
+            let k = &b["reply_markup"]["inline_keyboard"][0][i];
+            (
+                k["text"].as_str().unwrap().to_string(),
+                k["callback_data"].as_str().unwrap().to_string(),
+            )
+        };
+        let handover = find("Hand-over · ava (R2): R2 verified at abc123");
+        assert_eq!(row(&handover, 0), ("Accept".into(), "accept:R2".into()));
+        assert_eq!(row(&handover, 1), ("Send back".into(), "back:R2".into()));
+        let only = find("Only you · ava (R1): push to main");
+        assert_eq!(row(&only, 0), ("Done it myself".into(), format!("done:{id}")));
+        assert_eq!(row(&only, 1), ("Decline".into(), format!("decline:{id}")));
+    }
+
+    #[test]
+    fn mode_shows_and_sets_who_decides() {
+        let e = env();
+        let fake = Fake::start(
+            json!([
+                text_from(OWNER, 1, "/mode"),
+                text_from(OWNER, 2, "/mode auto"),
+                text_from(OWNER, 3, "/mode maybe")
+            ]),
+            None,
+        );
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        let t = texts(&fake);
+        assert_eq!(t[0], "Mode: ask (you decide)");
+        assert_eq!(t[1], "Mode set to auto (the conductor decides).");
+        assert!(
+            t[2].starts_with("Could not do that: mode must be ask or auto"),
+            "{}",
+            t[2]
+        );
+        assert_eq!(report::load_settings(&e.ctx).unwrap().mode, Mode::Auto);
+    }
+
+    #[test]
+    fn done_button_settles_once_and_a_press_from_another_chat_does_nothing() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        let id = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
+        let done = format!("done:{id}");
+        let fake = Fake::start(json!([press_in(99, 1, &done), press(2, &done), press(3, &done)]), None);
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+
+        let told = messages_for(&e.ctx, "ava", true).unwrap();
+        assert_eq!(told.len(), 1, "one note, from the owner's first press only");
+        assert!(told[0].body.starts_with("The owner did it by hand: push to main"));
+        let t = texts(&fake);
+        assert_eq!(t.len(), 2, "{t:?}");
+        assert_eq!(t[0], "Recorded: you did it yourself. The worker was told.");
+        assert!(t[1].contains("already settled"), "{}", t[1]);
+        let answered = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m, _)| m == "answerCallbackQuery")
+            .count();
+        assert_eq!(answered, 2, "the other chat's press is not even answered");
+    }
+
+    #[test]
+    fn accept_button_accepts_the_task_and_it_stops_waiting() {
+        let e = env();
+        handed_over(&e.ctx, "R2");
+        let fake = Fake::start(json!([press(1, "accept:R2"), text_from(OWNER, 2, "/waiting")]), None);
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        assert_eq!(task_state(&e.ctx, "R2"), TaskState::Accepted);
+        assert_eq!(texts(&fake), vec!["R2 accepted.", "Nothing waits for you."]);
+    }
+
+    #[test]
+    fn send_back_button_takes_the_next_text_as_the_reason() {
+        let e = env();
+        handed_over(&e.ctx, "R2");
+        let fake = Fake::start(json!([press(1, "back:R2")]), None);
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        assert_eq!(
+            texts(&fake),
+            vec!["Why is R2 sent back? Send the reason as your next message."]
+        );
+        assert_eq!(task_state(&e.ctx, "R2"), TaskState::HandedOver);
+
+        // The reason arrives in a later poll: the pending send-back was kept in telegram.json.
+        let fake = Fake::start(json!([text_from(OWNER, 2, "the tests are missing")]), None);
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        assert_eq!(texts(&fake), vec!["R2 sent back."]);
+        assert_eq!(task_state(&e.ctx, "R2"), TaskState::SentBack);
+        let told = messages_for(&e.ctx, "ava", true).unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].kind, MessageKind::SendBack);
+        assert_eq!(told[0].body, "R2 sent back: the tests are missing");
+        assert!(
+            messages_for(&e.ctx, "conductor", true).unwrap().is_empty(),
+            "the reason is not a new task"
+        );
+        assert_eq!(load_state(&e.ctx).unwrap().send_back, None);
     }
 
     #[test]
