@@ -43,7 +43,18 @@ pub fn serve(ctx: &Ctx, a: &NotepadArgs) -> Result<()> {
     let server = tiny_http::Server::http(("127.0.0.1", a.port))
         .map_err(|e| anyhow!("cannot listen on 127.0.0.1:{}: {e}", a.port))?;
     println!("http://127.0.0.1:{}/", a.port);
-    for mut req in server.incoming_requests() {
+    // One thread per request, so a long gate run never stalls the page's polling.
+    for req in server.incoming_requests() {
+        let ctx = ctx.clone();
+        let port = a.port;
+        std::thread::spawn(move || answer(&ctx, port, req));
+    }
+    Ok(())
+}
+
+fn answer(ctx: &Ctx, port: u16, mut req: tiny_http::Request) {
+    {
+        let a = NotepadArgs { port };
         let mut body = vec![];
         let r = match req.as_reader().read_to_end(&mut body) {
             Ok(_) => {
@@ -63,7 +74,6 @@ pub fn serve(ctx: &Ctx, a: &NotepadArgs) -> Result<()> {
                 .with_header(content_type),
         );
     }
-    Ok(())
 }
 
 /// Answer one request. `headers` are (name, value) pairs; names match without case.
@@ -488,6 +498,8 @@ fn render(text: &str, files: &[Entry]) -> String {
                 }
                 events.push(Event::Text(t[last..].to_string().into()));
             }
+            // Raw HTML in a note is shown as text, never run: a note must not be able to script the console.
+            Event::Html(h) | Event::InlineHtml(h) => events.push(Event::Text(h)),
             other => events.push(other),
         }
     }
@@ -872,6 +884,14 @@ mod tests {
         let r = call(ctx, "PUT", "/api/file?path=notes/run.sh", json!({ "text": "x" }));
         assert_eq!(r.status, 400);
         assert!(!ctx.crew.join("notes/run.sh").exists());
+    }
+
+    #[test]
+    fn raw_html_in_a_note_is_shown_as_text() {
+        let html = render("hi <script>alert(1)</script>\n\n<img src=x onerror=alert(2)>\n", &[]);
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
     }
 
     #[test]
