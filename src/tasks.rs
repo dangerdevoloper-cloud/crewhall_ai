@@ -173,6 +173,19 @@ pub fn handover(ctx: &Ctx, a: &HandoverArgs) -> Result<()> {
     Ok(())
 }
 
+/// A reviewed hand-over is no longer waiting: mark its messages read for the conductor and the owner, so the
+/// needs-you queue, the tick and Telegram stop showing it.
+fn settle_handovers(ctx: &Ctx, task: &str) -> Result<()> {
+    for reader in ["conductor", "owner"] {
+        for m in crate::core::messages_for(ctx, reader, true)? {
+            if m.kind == MessageKind::Handover && m.task.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(task)) {
+                crate::core::mark_read(ctx, &m.id, reader)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn accept(ctx: &Ctx, a: &TaskRef) -> Result<()> {
     let id = update_tasks(ctx, |tasks| {
         let t = find_task(tasks, &a.task)?;
@@ -187,6 +200,7 @@ pub fn accept(ctx: &Ctx, a: &TaskRef) -> Result<()> {
         t.updated = now();
         Ok(t.id.clone())
     })?;
+    settle_handovers(ctx, &id)?;
     println!("{id} · accepted");
     Ok(())
 }
@@ -209,6 +223,7 @@ pub fn send_back(ctx: &Ctx, a: &SendBackArgs) -> Result<()> {
     post(ctx, message(&worker, MessageKind::SendBack, &id, body))?;
     let crew = load_crew(ctx)?;
     let name = find_worker(&crew, &worker).map(|w| w.name.as_str()).unwrap_or(&worker);
+    settle_handovers(ctx, &id)?;
     println!("{id} · sent back · {name}");
     Ok(())
 }
@@ -414,8 +429,13 @@ mod tests {
         assert!(err.to_string().contains("running"), "{err}");
 
         handover(&e.ctx, &handover_args(&sha)).unwrap();
+        assert_eq!(messages_for(&e.ctx, "conductor", true).unwrap().len(), 1);
         accept(&e.ctx, &r9).unwrap();
         assert_eq!(state(&e.ctx), TaskState::Accepted);
+        assert!(
+            messages_for(&e.ctx, "conductor", true).unwrap().is_empty(),
+            "an accepted hand-over no longer waits"
+        );
         send_back(&e.ctx, &back).unwrap();
         assert_eq!(state(&e.ctx), TaskState::SentBack);
 

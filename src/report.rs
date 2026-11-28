@@ -104,6 +104,14 @@ pub fn set_mode(ctx: &Ctx, value: &str) -> Result<crate::model::Mode> {
 /// The owner settles an owner-only request (D3): `done` means the owner did it by hand. The request is marked read
 /// for the owner and the conductor, and the worker that asked is told.
 pub fn resolve_owner_only(ctx: &Ctx, message_id: &str, done: bool) -> Result<()> {
+    let already = core::messages_for(ctx, "owner", false)?
+        .into_iter()
+        .chain(core::messages_for(ctx, "conductor", false)?)
+        .find(|m| m.id == message_id)
+        .is_some_and(|m| m.read_by.iter().any(|r| r == "owner"));
+    if already {
+        anyhow::bail!("{message_id} is already settled");
+    }
     let m = core::mark_read(ctx, message_id, "owner")?;
     if m.kind != MessageKind::OwnerOnly {
         anyhow::bail!("{message_id} is not an owner-only request");
@@ -265,6 +273,11 @@ mod tests {
         let told = core::messages_for(&e.ctx, "ava", true).unwrap();
         assert_eq!(told.len(), 1);
         assert!(told[0].body.starts_with("The owner declined: first line"));
+        assert!(
+            resolve_owner_only(&e.ctx, &id, true).is_err(),
+            "a second press settles nothing"
+        );
+        assert_eq!(core::messages_for(&e.ctx, "ava", false).unwrap().len(), 1);
     }
 
     #[test]
