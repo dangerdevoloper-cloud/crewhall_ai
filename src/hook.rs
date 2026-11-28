@@ -27,6 +27,8 @@ const LESSON_CHARS: usize = 2000;
 const NOW_CHARS: usize = 4000;
 /// How many unread messages a starting worker sees by their first line.
 const UNREAD_LINES: usize = 10;
+/// How much of a blocked command an owner-only item carries.
+const COMMAND_CHARS: usize = 200;
 
 /// The fields Crewhall reads from a hook event; unknown fields are ignored.
 #[derive(Debug, Default, Deserialize)]
@@ -162,7 +164,7 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
     if over_budget(input, worker, ctx, at, &mut out) {
         return out;
     }
-    if let Some((kind, what)) = owner_only(input) {
+    if let Some((kind, what)) = owner_only(input, ctx) {
         tell_owner(ctx, worker, &what, kind, at, &mut out);
         return block(
             out,
@@ -176,7 +178,11 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
     let field = |k: &str| input.tool_input.get(k).and_then(|v| v.as_str());
     if worker != CONDUCTOR {
         let targets: Vec<String> = match tool {
-            "Edit" | "Write" | "MultiEdit" => field("file_path").map(String::from).into_iter().collect(),
+            "Edit" | "Write" | "MultiEdit" => field("file_path")
+                .filter(|p| inside(ctx, &lexical(&cwd(ctx, input).join(p))))
+                .map(String::from)
+                .into_iter()
+                .collect(),
             "Bash" => field("command").map_or_else(Vec::new, |c| bash_targets(ctx, input, c)),
             _ => vec![],
         };
@@ -200,13 +206,22 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
     out
 }
 
-/// The owner-only kind of a tool call and the command or path that makes it so.
-fn owner_only(input: &HookInput) -> Option<(OwnerOnly, String)> {
+/// The owner-only kind of a tool call and what the owner's item says about it: the path, or the command cut to
+/// `COMMAND_CHARS`. A command that touches credentials is named only by its program and the credential path or
+/// verb, since the rest of it may hold the secret.
+fn owner_only(input: &HookInput, ctx: &Ctx) -> Option<(OwnerOnly, String)> {
     let field = |k: &str| input.tool_input.get(k).and_then(|v| v.as_str());
     let keys: &[&str] = match input.tool_name.as_deref().unwrap_or("") {
         "Bash" => {
             let c = field("command")?;
-            return guard::classify_command(c).map(|k| (k, c.to_string()));
+            let dir = cwd(ctx, input);
+            let kind = guard::classify_command_in(c, &dir)?;
+            let what = match guard::credential_subject(c, &dir) {
+                Some(s) => s,
+                None if kind == OwnerOnly::Credentials => "a shell command".to_string(),
+                None => c.chars().take(COMMAND_CHARS).collect(),
+            };
+            return Some((kind, what));
         }
         "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => &["file_path", "notebook_path"],
         "Grep" => &["path", "glob"],
@@ -294,12 +309,7 @@ fn stop(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>, out: &m
 
 /// The files a worker's shell command writes, as absolute paths inside this repository's worktrees.
 fn bash_targets(ctx: &Ctx, input: &HookInput, command: &str) -> Vec<String> {
-    let base = input
-        .cwd
-        .as_deref()
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| ctx.root.clone(), PathBuf::from);
-    let worktrees = ctx.worktrees_dir();
+    let base = cwd(ctx, input);
     guard::write_targets(command)
         .into_iter()
         .filter_map(|w| {
@@ -309,15 +319,28 @@ fn bash_targets(ctx: &Ctx, input: &HookInput, command: &str) -> Vec<String> {
             {
                 p.push(name);
             }
-            let inside = p.starts_with(&ctx.root) || p.starts_with(&worktrees);
             let shared = tracked(&p)
                 || crate::claims::holder(ctx, &p.to_string_lossy())
                     .ok()
                     .flatten()
                     .is_some();
-            (inside && shared).then(|| p.to_string_lossy().into_owned())
+            (inside(ctx, &p) && shared).then(|| p.to_string_lossy().into_owned())
         })
         .collect()
+}
+
+/// The directory a tool call runs in: the event's cwd, else the repository root.
+fn cwd(ctx: &Ctx, input: &HookInput) -> PathBuf {
+    input
+        .cwd
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| ctx.root.clone(), PathBuf::from)
+}
+
+/// Inside this repository or its worker worktrees: the only files claims are about (D6).
+fn inside(ctx: &Ctx, p: &Path) -> bool {
+    p.starts_with(&ctx.root) || p.starts_with(ctx.worktrees_dir())
 }
 
 /// Files git tracks are shared between workers (so are files someone already claimed); a log or scratch file a
@@ -1007,6 +1030,99 @@ mod tests {
         assert_eq!(decide(&bash(&e.ctx, quiet), "ben", Some(&e.ctx)).code, 0);
         let after: crate::model::Claims = crate::store::read_json(&e.ctx.claims_file()).unwrap();
         assert_eq!(before.claims.len(), after.claims.len());
+    }
+
+    // ---------- R15 ----------
+
+    #[test]
+    fn r15_5_a_credentials_item_names_the_program_and_path_never_the_command() {
+        let e = env();
+        for (cmd, body) in [
+            (
+                "docker login -u bob -p s3cr3t-pw ghcr.io",
+                "docker login · touching logins or credentials",
+            ),
+            (
+                "echo TOKEN=sk-live-s3cr3t > .env",
+                "echo .env · touching logins or credentials",
+            ),
+            (
+                "git -c credential.helper='!echo password=s3cr3t' push",
+                "git · touching logins or credentials",
+            ),
+            (
+                "bash <<EOF\necho K=s3cr3t >> .env.local\nEOF",
+                "echo .env.local · touching logins or credentials",
+            ),
+            // A line that is owner-only for another reason still never carries the secret.
+            (
+                "rm old && echo TOKEN=s3cr3t > .env",
+                "echo .env · deleting files or data",
+            ),
+        ] {
+            assert_eq!(decide(&bash(&e.ctx, cmd), "ava", Some(&e.ctx)).code, 2, "{cmd}");
+            let items = sent(&e.ctx, "owner", MessageKind::OwnerOnly);
+            assert_eq!(items.last().unwrap().body, body, "{cmd}");
+        }
+        let items = sent(&e.ctx, "owner", MessageKind::OwnerOnly);
+        assert!(items.iter().all(|m| !m.body.contains("s3cr3t")));
+        let kept = std::fs::read_to_string(e.ctx.run_dir().join("hook-sent.json")).unwrap();
+        assert!(!kept.contains("s3cr3t"), "{kept}");
+    }
+
+    #[test]
+    fn r15_5_other_owner_only_items_keep_the_command_cut_to_200_characters() {
+        let e = env();
+        let cmd = format!("rm -rf {}", "é".repeat(300));
+        assert_eq!(decide(&bash(&e.ctx, &cmd), "ava", Some(&e.ctx)).code, 2);
+        let items = sent(&e.ctx, "owner", MessageKind::OwnerOnly);
+        let want: String = cmd.chars().take(200).collect();
+        assert_eq!(items[0].body, format!("{want} · deleting files or data"));
+    }
+
+    #[test]
+    fn r15_6_edits_outside_the_repository_are_never_claimed_or_blocked() {
+        let e = env();
+        let outside = e.ctx.root.parent().unwrap().join("scratch/x.txt");
+        let outside = outside.to_string_lossy().into_owned();
+        let write = |who: &str| {
+            let i = input(
+                "PreToolUse",
+                Some("Write"),
+                serde_json::json!({ "file_path": outside }),
+                &e.ctx,
+            );
+            decide(&i, who, Some(&e.ctx)).code
+        };
+        assert_eq!(write("ava"), 0);
+        assert_eq!(crate::claims::holder(&e.ctx, &outside).unwrap(), None);
+        // Even a claim someone made on it by hand does not block an edit outside the repository.
+        crate::claims::ensure(&e.ctx, &outside, "ava", None).unwrap().unwrap();
+        assert_eq!(write("ben"), 0);
+        let i = input("PreToolUse", Some("Edit"), file(&e.ctx, "src/in.rs"), &e.ctx);
+        assert_eq!(decide(&i, "ben", Some(&e.ctx)).code, 0);
+        assert_eq!(
+            crate::claims::holder(&e.ctx, "src/in.rs").unwrap().unwrap().worker,
+            "ben"
+        );
+    }
+
+    #[test]
+    fn r15_7a_git_checkout_of_a_path_in_the_event_cwd_is_blocked() {
+        let e = env();
+        crate::git::testing::commit_file(&e.ctx.root, "src/a.rs", "a\n");
+        assert_eq!(
+            decide(&bash(&e.ctx, "git checkout src/a.rs"), "ava", Some(&e.ctx)).code,
+            2
+        );
+        assert_eq!(
+            decide(&bash(&e.ctx, "git checkout feat/x"), "ava", Some(&e.ctx)).code,
+            0
+        );
+        assert_eq!(
+            decide(&bash(&e.ctx, "git checkout -b src"), "ava", Some(&e.ctx)).code,
+            0
+        );
     }
 
     #[test]

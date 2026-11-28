@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use regex::Regex;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::cli::GuardCmd;
@@ -29,7 +30,8 @@ impl OwnerOnly {
 /// `crewhall guard check "<cmd>"`.
 pub fn run(cmd: &GuardCmd) -> Result<()> {
     let GuardCmd::Check { command } = cmd;
-    match classify_command(command) {
+    let cwd = std::env::current_dir()?;
+    match classify_command_in(command, &cwd) {
         Some(k) => println!("owner-only: {}", k.describe()),
         None => println!("allowed"),
     }
@@ -39,7 +41,13 @@ pub fn run(cmd: &GuardCmd) -> Result<()> {
 /// Judge a shell command line. Every simple command in it is judged by its program and arguments, including
 /// the ones inside `$(…)`, backticks, `sh -c`, `eval`, `find -exec` and wrappers like `sudo` or `xargs`.
 pub fn classify_command(cmd: &str) -> Option<OwnerOnly> {
-    classify_at(cmd, 0)
+    classify_command_in(cmd, Path::new("."))
+}
+
+/// `classify_command` for a command run in `cwd`: an operand of `git checkout` that names an existing file there
+/// is a path, so the checkout discards changes.
+pub fn classify_command_in(cmd: &str, cwd: &Path) -> Option<OwnerOnly> {
+    classify_at(cmd, cwd, 0)
 }
 
 /// Judge a file path a tool reads or writes.
@@ -53,11 +61,78 @@ pub fn classify_path(path: &str) -> Option<OwnerOnly> {
         || name.ends_with(".key")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
-        || matches!(name, ".netrc" | ".npmrc" | ".pgpass")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("id_dsa")
+        || matches!(name, ".netrc" | ".npmrc" | ".pgpass" | ".git-credentials")
         || (name.starts_with("credentials") && name.ends_with(".json"))
-        || p == ".aws/credentials"
-        || p.ends_with("/.aws/credentials");
+        || [".aws/credentials", ".docker/config.json", ".kube/config"]
+            .iter()
+            .any(|f| p == *f || p.ends_with(&format!("/{f}")));
     hit.then_some(OwnerOnly::Credentials)
+}
+
+/// Verbs that name a credential command in an owner-only item. A fixed list, so no secret can be one of them.
+const CREDENTIAL_VERBS: &[&str] = &[
+    "login",
+    "logout",
+    "adduser",
+    "add-user",
+    "token",
+    "auth",
+    "secret",
+    "ssh-key",
+    "gpg-key",
+    "configure",
+    "config",
+    "credential",
+];
+
+/// What an owner-only item may say about a command line that touches credentials: the program and the credential
+/// path, or the program and a fixed verb (`echo .env`, `docker login`). Never the rest of the line, which may hold
+/// the secret. Shell scripts, heredocs included, are searched too. `None` when nothing on the line can be named so.
+pub fn credential_subject(cmd: &str, cwd: &Path) -> Option<String> {
+    subject_at(cmd, cwd, 0)
+}
+
+fn subject_at(cmd: &str, cwd: &Path, depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    for c in lex(cmd, depth)?.iter().filter(|c| !c.arith) {
+        let path = c
+            .redirects
+            .iter()
+            .map(|(_, t)| t)
+            .chain(&c.words)
+            .find(|w| names_credential(w));
+        if path.is_none() {
+            let scripts = c
+                .heredocs
+                .iter()
+                .chain(c.words.iter().filter(|w| w.contains(char::is_whitespace)));
+            if let Some(s) = scripts.into_iter().find_map(|t| subject_at(t, cwd, depth + 1)) {
+                return Some(s);
+            }
+            if classify_words(&c.words, cwd, depth) != Some(OwnerOnly::Credentials) {
+                continue;
+            }
+        }
+        let lead = c.words.iter().find(|w| {
+            !is_assignment(w)
+                && !KEYWORDS.contains(&w.as_str())
+                && !w.starts_with('-')
+                && !WRAPPERS.contains(&program(w).as_str())
+        });
+        let verb = c
+            .words
+            .iter()
+            .map(|w| w.to_lowercase())
+            .find(|w| CREDENTIAL_VERBS.contains(&w.as_str()));
+        let path = path.map(|p| p.rsplit('=').next().unwrap_or(p).to_string());
+        let parts: Vec<String> = [lead.map(|w| program(w)), verb, path].into_iter().flatten().collect();
+        return (!parts.is_empty()).then(|| parts.join(" "));
+    }
+    None
 }
 
 /// Deeper nesting than this is not judged; it is blocked.
@@ -86,8 +161,10 @@ const SERVICE_VERBS: &[&str] = &[
 static DESTRUCTIVE_SQL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(drop|truncate|delete\s+from|source)\b|(^|[\s'"])\.read\b"#).expect("valid regex")
 });
+static REDIS_FLUSH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bflush(all|db)\b").expect("valid regex"));
+static MONGO_DROP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bdropdatabase\b").expect("valid regex"));
 
-fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
+fn classify_at(cmd: &str, cwd: &Path, depth: usize) -> Option<OwnerOnly> {
     if depth > MAX_DEPTH {
         return Some(OwnerOnly::Delete);
     }
@@ -98,7 +175,7 @@ fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
         if c.arith {
             // Variables here are numbers, not programs; a word that names a program is still judged.
             let words: Vec<String> = c.words.iter().skip_while(|w| is_unknown_program(w)).cloned().collect();
-            if let Some(k) = classify_words(&words, depth) {
+            if let Some(k) = classify_words(&words, cwd, depth) {
                 return Some(k);
             }
             continue;
@@ -106,7 +183,7 @@ fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
         if c.redirects.iter().any(|(_, t)| names_credential(t)) {
             return Some(OwnerOnly::Credentials);
         }
-        if let Some(k) = classify_words(&c.words, depth) {
+        if let Some(k) = classify_words(&c.words, cwd, depth) {
             return Some(k);
         }
         // A SQL client reading a file: what it runs is unknown.
@@ -129,11 +206,14 @@ fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
     {
         return Some(OwnerOnly::Delete);
     }
-    // A SQL client anywhere on the line: its SQL may come from an argument, a pipe or a heredoc.
-    if cmds
-        .iter()
-        .any(|c| c.words.iter().any(|w| SQL_CLIENTS.contains(&program(w).as_str())))
-        && DESTRUCTIVE_SQL.is_match(cmd)
+    // A database client anywhere on the line: what it runs may come from an argument, a pipe or a heredoc.
+    let on_line = |clients: &[&str]| {
+        cmds.iter()
+            .any(|c| c.words.iter().any(|w| clients.contains(&program(w).as_str())))
+    };
+    if (on_line(SQL_CLIENTS) && DESTRUCTIVE_SQL.is_match(cmd))
+        || (on_line(&["redis-cli"]) && REDIS_FLUSH.is_match(cmd))
+        || (on_line(&["mongo", "mongosh"]) && MONGO_DROP.is_match(cmd))
     {
         return Some(OwnerOnly::Delete);
     }
@@ -141,7 +221,7 @@ fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
     if cmds.iter().any(|c| feeds_shell(&c.words)) {
         for c in &cmds {
             for text in c.heredocs.iter().chain(c.words.iter()) {
-                if let Some(k) = classify_at(text, depth + 1) {
+                if let Some(k) = classify_at(text, cwd, depth + 1) {
                     return Some(k);
                 }
             }
@@ -229,13 +309,19 @@ fn feeds_shell(words: &[String]) -> bool {
     })
 }
 
-fn classify_words(words: &[String], depth: usize) -> Option<OwnerOnly> {
+fn classify_words(words: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
     use OwnerOnly::*;
     if depth > MAX_DEPTH {
         return Some(Delete);
     }
     if words.iter().any(|w| names_credential(w)) {
         return Some(Credentials);
+    }
+    if words.iter().any(|w| bypasses_lock(w)) {
+        return Some(BranchOrHistory);
+    }
+    if data_reset(words) {
+        return Some(Delete);
     }
     let start = words
         .iter()
@@ -249,11 +335,11 @@ fn classify_words(words: &[String], depth: usize) -> Option<OwnerOnly> {
     let sub = word_at(args, sub_index(args, &[]));
     match prog.as_str() {
         "command" if matches!(word_at(args, 0), "-v" | "-V") => None,
-        p if WRAPPERS.contains(&p) => wrapped(args, depth),
-        p if SHELLS.contains(&p) || p == "su" => dash_c_script(args).and_then(|s| classify_at(s, depth + 1)),
-        "eval" => classify_at(&args.join(" "), depth + 1),
+        p if WRAPPERS.contains(&p) => wrapped(args, cwd, depth),
+        p if SHELLS.contains(&p) || p == "su" => dash_c_script(args).and_then(|s| classify_at(s, cwd, depth + 1)),
+        "eval" => classify_at(&args.join(" "), cwd, depth + 1),
         "rm" | "rmdir" | "unlink" | "shred" | "truncate" | "dropdb" => Some(Delete),
-        "find" => classify_find(args, depth),
+        "find" => classify_find(args, cwd, depth),
         "rsync"
             if args
                 .iter()
@@ -262,9 +348,9 @@ fn classify_words(words: &[String], depth: usize) -> Option<OwnerOnly> {
             Some(Delete)
         }
         "psql" if args.iter().any(|a| a.starts_with("-f") || a.starts_with("--file")) => Some(Delete),
-        "ssh" => classify_ssh(args, depth),
+        "ssh" => classify_ssh(args, cwd, depth),
         "kubectl" => classify_kubectl(args),
-        "git" => classify_git(args),
+        "git" => classify_git(args, cwd),
         "docker" | "podman" => classify_docker(args),
         "docker-compose" | "podman-compose" => classify_compose(args),
         "systemctl" | "service" if has(SERVICE_VERBS) => Some(Restart),
@@ -280,13 +366,34 @@ fn classify_words(words: &[String], depth: usize) -> Option<OwnerOnly> {
     }
 }
 
+/// An assignment that gets past the main-branch pre-push lock: `CREWHALL_MERGE` (which tells the lock a push comes
+/// from `crewhall merge`) or a git config variable that moves the hooks folder.
+fn bypasses_lock(word: &str) -> bool {
+    is_assignment(word) && (word.starts_with("CREWHALL_MERGE=") || word.to_lowercase().contains("hookspath"))
+}
+
+/// A command that wipes a database, wherever its program sits among the words (`npx prisma`, `bundle exec rake`,
+/// `python manage.py`).
+fn data_reset(words: &[String]) -> bool {
+    words.iter().enumerate().any(|(k, w)| {
+        let rest = &words[k + 1..];
+        let has = |name: &str| rest.iter().any(|a| a == name);
+        match program(w).as_str() {
+            "prisma" => (has("migrate") && has("reset")) || has("--force-reset"),
+            "rails" | "rake" => rest.iter().any(|a| a.starts_with("db:drop") || a == "db:reset"),
+            "django-admin" | "manage.py" => has("flush"),
+            _ => false,
+        }
+    })
+}
+
 /// The command a wrapper runs. Its options may take values (`sudo -u bob rm`), so every later position is tried
 /// as the start of the command; a nested wrapper already tries every position after it.
-fn wrapped(args: &[String], depth: usize) -> Option<OwnerOnly> {
+fn wrapped(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
     for k in 0..args.len() {
         // `sudo -u $USER ls`: a variable right after an option is that option's value, not the program.
         let option_value = k > 0 && args[k - 1].starts_with('-') && is_unknown_program(&args[k]);
-        if !option_value && let Some(kind) = classify_words(&args[k..], depth + 1) {
+        if !option_value && let Some(kind) = classify_words(&args[k..], cwd, depth + 1) {
             return Some(kind);
         }
         if WRAPPERS.contains(&program(&args[k]).as_str()) {
@@ -296,7 +403,7 @@ fn wrapped(args: &[String], depth: usize) -> Option<OwnerOnly> {
     None
 }
 
-fn classify_find(args: &[String], depth: usize) -> Option<OwnerOnly> {
+fn classify_find(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
     if args.iter().any(|a| a == "-delete") {
         return Some(OwnerOnly::Delete);
     }
@@ -305,7 +412,7 @@ fn classify_find(args: &[String], depth: usize) -> Option<OwnerOnly> {
         if matches!(args[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
             let rest = &args[i + 1..];
             let end = rest.iter().position(|a| a == ";" || a == "+").unwrap_or(rest.len());
-            if let Some(k) = classify_words(&rest[..end], depth + 1) {
+            if let Some(k) = classify_words(&rest[..end], cwd, depth + 1) {
                 return Some(k);
             }
             i += end;
@@ -316,7 +423,7 @@ fn classify_find(args: &[String], depth: usize) -> Option<OwnerOnly> {
 }
 
 /// `ssh [options] host [command…]`: the remote command is judged like a local one.
-fn classify_ssh(args: &[String], depth: usize) -> Option<OwnerOnly> {
+fn classify_ssh(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
     let with_value = [
         "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R",
         "-S", "-W", "-w",
@@ -326,7 +433,7 @@ fn classify_ssh(args: &[String], depth: usize) -> Option<OwnerOnly> {
     if remote.is_empty() {
         return None;
     }
-    classify_at(&remote.join(" "), depth + 1)
+    classify_at(&remote.join(" "), cwd, depth + 1)
 }
 
 fn classify_kubectl(args: &[String]) -> Option<OwnerOnly> {
@@ -356,15 +463,24 @@ fn classify_kubectl(args: &[String]) -> Option<OwnerOnly> {
     }
 }
 
-fn classify_git(args: &[String]) -> Option<OwnerOnly> {
+fn classify_git(args: &[String], cwd: &Path) -> Option<OwnerOnly> {
     use OwnerOnly::*;
     let j = sub_index(args, &["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);
-    if args[..j.min(args.len())]
-        .iter()
-        .any(|a| a.to_lowercase().contains("credential"))
-    {
+    let pre = &args[..j.min(args.len())];
+    if pre.iter().any(|a| a.to_lowercase().contains("credential")) {
         return Some(Credentials);
     }
+    // Another hooks folder skips the main-branch pre-push lock.
+    let hooks_path = |a: &String| a.to_lowercase().contains("hookspath");
+    if pre.iter().any(hooks_path) {
+        return Some(BranchOrHistory);
+    }
+    // `git -C dir` runs in dir, so the paths it names are there.
+    let dir = pre
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "-C")
+        .fold(cwd.to_path_buf(), |d, (k, _)| d.join(word_at(pre, k + 1)));
     let sub = word_at(args, j);
     let rest = args.get(j + 1..).unwrap_or(&[]);
     let has = |names: &[&str]| rest.iter().any(|a| names.contains(&a.as_str()));
@@ -381,8 +497,11 @@ fn classify_git(args: &[String]) -> Option<OwnerOnly> {
     match sub {
         "clean" if !rest.iter().any(|a| a == "--dry-run" || short_has(a, &['n'])) => Some(Delete),
         "rm" => Some(Delete),
+        // `-B` and `-C` move an existing branch to a new commit.
+        "checkout" if rest.iter().any(|a| short_has(a, &['B'])) => Some(BranchOrHistory),
+        "switch" if has(&["--force-create"]) || rest.iter().any(|a| short_has(a, &['C'])) => Some(BranchOrHistory),
         // Both overwrite uncommitted changes in the working tree; `restore --staged` alone only unstages.
-        "checkout" if has(&["--", ".", "-f", "--force"]) => Some(Delete),
+        "checkout" if has(&["--", ".", "-f", "--force"]) || checkout_paths(rest, &dir) => Some(Delete),
         "switch" if has(&["--discard-changes", "-f", "--force"]) => Some(Delete),
         "restore" if !staged_only(rest) => Some(Delete),
         "stash" if matches!(first, "drop" | "clear") => Some(Delete),
@@ -390,7 +509,9 @@ fn classify_git(args: &[String]) -> Option<OwnerOnly> {
         "branch" | "tag" if has(&["--delete"]) || rest.iter().any(|a| short_has(a, &['d', 'D'])) => {
             Some(BranchOrHistory)
         }
-        "push" if rest.iter().any(force_or_delete) => Some(BranchOrHistory),
+        "branch" if has(&["--force"]) || rest.iter().any(|a| short_has(a, &['f'])) => Some(BranchOrHistory),
+        "push" if rest.iter().any(force_or_delete) || has(&["--no-verify"]) => Some(BranchOrHistory),
+        "config" if rest.iter().any(hooks_path) => Some(BranchOrHistory),
         "reset" if has(&["--hard", "--merge"]) => Some(BranchOrHistory),
         "revert" | "rebase" | "filter-branch" | "filter-repo" | "update-ref" => Some(BranchOrHistory),
         "reflog" if matches!(first, "expire" | "delete") => Some(BranchOrHistory),
@@ -398,6 +519,15 @@ fn classify_git(args: &[String]) -> Option<OwnerOnly> {
         s if s.starts_with("credential") => Some(Credentials),
         _ => None,
     }
+}
+
+/// `git checkout` operands that are paths, not a branch: one that exists in `dir`, a pattern no branch name can be
+/// (`*`, `?`, `[`, a leading `:`), or paths read from a file.
+fn checkout_paths(rest: &[String], dir: &Path) -> bool {
+    rest.iter().any(|a| a.starts_with("--pathspec-from-file"))
+        || operands(rest, &["-b", "-B", "--orphan"])
+            .iter()
+            .any(|op| op.contains(['*', '?', '[']) || op.starts_with(':') || dir.join(op).exists())
 }
 
 fn staged_only(rest: &[String]) -> bool {
@@ -1392,6 +1522,175 @@ mod tests {
     fn redirections_still_reveal_credentials() {
         check(Credentials, &["cat < .env", "echo x 2>.env"]);
         assert_eq!(classify_command("echo x > notes.txt"), None);
+    }
+
+    // ---------- R15 ----------
+
+    #[test]
+    fn r15_5_a_credential_subject_never_carries_the_command() {
+        let s = |c: &str| credential_subject(c, Path::new("."));
+        assert_eq!(
+            s("docker login -u bob -p s3cr3t ghcr.io").as_deref(),
+            Some("docker login")
+        );
+        assert_eq!(s("docker --config d login").as_deref(), Some("docker login"));
+        assert_eq!(s("echo TOKEN=sk-live-abc > .env").as_deref(), Some("echo .env"));
+        assert_eq!(
+            s("docker run --env-file=config/.env img").as_deref(),
+            Some("docker config/.env")
+        );
+        assert_eq!(s("gh auth login --with-token ghp_abc").as_deref(), Some("gh auth"));
+        assert_eq!(
+            s("git -c credential.helper='!echo password=hunter2' push").as_deref(),
+            Some("git")
+        );
+        assert_eq!(s("sh -c 'echo S=abc > .env'").as_deref(), Some("echo .env"));
+        assert_eq!(s("rm old && echo TOKEN=abc > .env").as_deref(), Some("echo .env"));
+        assert_eq!(
+            s("bash <<EOF\nrm x; echo K=abc > .env\nEOF").as_deref(),
+            Some("echo .env")
+        );
+        assert_eq!(s("sudo -n cat ~/.ssh/id_rsa").as_deref(), Some("cat ~/.ssh/id_rsa"));
+        assert_eq!(s("rm -rf x"), None);
+        assert_eq!(s("cargo test"), None);
+    }
+
+    #[test]
+    fn r15_7a_checking_out_a_path_discards_changes() {
+        let repo = crate::git::testing::repo();
+        let dir = repo.path();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "a\n").unwrap();
+        let at = |c: &str| classify_command_in(c, dir);
+        for c in [
+            "git checkout src/a.rs",
+            "git checkout HEAD~1 README.md",
+            "git checkout docs",
+            "git checkout main -- anything",
+            "git checkout '*.rs'",
+            "git -C src checkout a.rs",
+            "git restore README.md",
+        ] {
+            assert_eq!(at(c), Some(Delete), "{c:?} should be Delete");
+        }
+        for c in [
+            "git checkout feat/x",
+            "git checkout -b x",
+            "git checkout -b docs",
+            "git checkout --orphan docs",
+            "git checkout main",
+            "git checkout -",
+        ] {
+            assert_eq!(at(c), None, "{c:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn r15_7b_forced_branch_moves_rewrite_history() {
+        check(
+            BranchOrHistory,
+            &[
+                "git branch -f main HEAD~3",
+                "git branch --force main abc",
+                "git checkout -B main",
+                "git checkout -B main origin/main",
+                "git switch -C main",
+                "git switch --force-create main",
+            ],
+        );
+        for c in ["git switch -c feat/x", "git checkout -b feat/x", "git branch feat/x"] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn r15_7c_bypassing_the_main_branch_lock_is_owner_only() {
+        check(
+            BranchOrHistory,
+            &[
+                "git push --no-verify origin main",
+                "git -c core.hooksPath=/dev/null push origin main",
+                "git -c CORE.HOOKSPATH=x commit -m y",
+                "git config core.hooksPath /tmp/none",
+                "git config --local core.hookspath .nohooks",
+                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x git push",
+                "CREWHALL_MERGE=1 git push origin main",
+                "env CREWHALL_MERGE=1 git push origin main",
+                "export CREWHALL_MERGE=1",
+            ],
+        );
+        for c in [
+            "git push origin feat/x",
+            "git config user.name x",
+            "git -c core.pager=cat log",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn r15_7d_more_credential_paths() {
+        for p in [
+            ".git-credentials",
+            "/home/u/.git-credentials",
+            "/home/u/.ssh/id_ecdsa",
+            "id_ecdsa_sk.pub",
+            "/home/u/.ssh/id_dsa",
+            "/home/u/.docker/config.json",
+            ".docker/config.json",
+            "/home/u/.kube/config",
+            ".kube/config",
+        ] {
+            assert_eq!(classify_path(p), Some(Credentials), "{p:?}");
+        }
+        for p in [
+            "config.json",
+            "src/config",
+            "docker/config.json",
+            "kube/config",
+            "src/config.json",
+        ] {
+            assert_eq!(classify_path(p), None, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn r15_7e_data_resets_are_delete() {
+        check(
+            Delete,
+            &[
+                "prisma migrate reset",
+                "npx prisma migrate reset --force",
+                "pnpm prisma db push --force-reset",
+                "prisma db push --force-reset",
+                "rails db:drop",
+                "bin/rails db:reset",
+                "bundle exec rake db:drop",
+                "rake db:reset",
+                "redis-cli FLUSHALL",
+                "redis-cli -n 2 flushdb",
+                "redis-cli FlushAll async",
+                "echo FLUSHALL | redis-cli",
+                "mongosh --eval 'db.dropDatabase()'",
+                "mongo app --eval \"db.dropDatabase()\"",
+                "django-admin flush --noinput",
+                "python manage.py flush",
+                "./manage.py flush --no-input",
+            ],
+        );
+        for c in [
+            "prisma migrate dev",
+            "prisma db push",
+            "rails db:migrate",
+            "rake db:seed",
+            "redis-cli get k",
+            "mongosh --eval 'db.users.find()'",
+            "python manage.py migrate",
+            "django-admin startproject x",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
     }
 
     #[test]
