@@ -38,7 +38,7 @@ const SHELLS: [&str; 10] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", 
 const WORKER_SKILL: &str = include_str!("../plugin/skills/worker/SKILL.md");
 
 /// The programs and waits every tmux and claude call uses. Read from the environment only at the entry points.
-struct Tools {
+pub(crate) struct Tools {
     tmux: Option<PathBuf>,
     claude: PathBuf,
     /// This crewhall binary, for the hook commands.
@@ -50,7 +50,7 @@ struct Tools {
 }
 
 impl Tools {
-    fn from_env() -> Result<Tools> {
+    pub(crate) fn from_env() -> Result<Tools> {
         let tmux = match std::env::var_os("CREWHALL_TMUX") {
             Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
             _ => on_path("tmux"),
@@ -218,7 +218,7 @@ pub fn launch(ctx: &Ctx, a: &LaunchArgs) -> Result<()> {
     launch_with(ctx, &Tools::from_env()?, a)
 }
 
-fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
+pub(crate) fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
     let w = worker(ctx, &a.worker)?;
     if w.cli != "claude" {
         bail!(
@@ -484,7 +484,7 @@ pub fn stop(ctx: &Ctx, worker: &str) -> Result<()> {
     stop_with(ctx, &Tools::from_env()?, worker)
 }
 
-fn stop_with(ctx: &Ctx, t: &Tools, who: &str) -> Result<()> {
+pub(crate) fn stop_with(ctx: &Ctx, t: &Tools, who: &str) -> Result<()> {
     let w = worker(ctx, who)?;
     let r = session_of(ctx, &w)?;
     match (&r.tmux_target, &r.session_id) {
@@ -515,12 +515,12 @@ pub fn say(ctx: &Ctx, worker: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Type `text` into a worker's session once its input line is ready. Used by `say` and the web console.
+/// Type `text` into a worker's session once its input line is ready.
 pub fn send(ctx: &Ctx, worker: &str, text: &str) -> Result<()> {
     send_with(ctx, &Tools::from_env()?, worker, text)
 }
 
-fn send_with(ctx: &Ctx, t: &Tools, who: &str, text: &str) -> Result<()> {
+pub(crate) fn send_with(ctx: &Ctx, t: &Tools, who: &str, text: &str) -> Result<()> {
     let w = worker(ctx, who)?;
     let r = session_of(ctx, &w)?;
     let Some(target) = r.tmux_target else {
@@ -555,12 +555,12 @@ pub fn peek(ctx: &Ctx, worker: &str, lines: usize) -> Result<()> {
     Ok(())
 }
 
-/// The last `lines` lines of a worker's screen (tmux) or log (background session). Used by the web console.
+/// The last `lines` lines of a worker's screen (tmux) or log (background session).
 pub fn capture(ctx: &Ctx, worker: &str, lines: usize) -> Result<String> {
     capture_with(ctx, &Tools::from_env()?, worker, lines)
 }
 
-fn capture_with(ctx: &Ctx, t: &Tools, who: &str, lines: usize) -> Result<String> {
+pub(crate) fn capture_with(ctx: &Ctx, t: &Tools, who: &str, lines: usize) -> Result<String> {
     let w = worker(ctx, who)?;
     let r = session_of(ctx, &w)?;
     let text = match (&r.tmux_target, &r.session_id) {
@@ -570,6 +570,48 @@ fn capture_with(ctx: &Ctx, t: &Tools, who: &str, lines: usize) -> Result<String>
     };
     let all: Vec<&str> = text.trim_end().lines().collect();
     Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+}
+
+/// Answer the permission dialog on a worker's tmux window: allow sends `1` (Yes), deny sends Escape. Refused, with
+/// no key sent, unless the visible screen shows a permission dialog; fails when the dialog is still there after.
+pub fn answer_permission(ctx: &Ctx, worker: &str, allow: bool) -> Result<()> {
+    answer_permission_with(ctx, &Tools::from_env()?, worker, allow)
+}
+
+pub(crate) fn answer_permission_with(ctx: &Ctx, t: &Tools, who: &str, allow: bool) -> Result<()> {
+    let w = worker(ctx, who)?;
+    let r = session_of(ctx, &w)?;
+    let Some(target) = r.tmux_target else {
+        let id = r.session_id.unwrap_or_default();
+        bail!(
+            "not answered: {} runs as background session {id}; answer it with `claude attach {id}`",
+            w.name
+        );
+    };
+    let ex = exact(&target);
+    let screen = t
+        .screen(&ex)
+        .with_context(|| format!("not answered: window {target} is gone"))?;
+    if !asks_permission(&screen) {
+        bail!("not answered: {target} shows no permission dialog");
+    }
+    let key = if allow { "1" } else { "Escape" };
+    t.keys(&ex, key)?;
+    if asks_permission(&t.screen(&ex)?) {
+        bail!(
+            "{target} still shows a permission dialog after {key}: look with `crewhall peek {}`",
+            w.id
+        );
+    }
+    Ok(())
+}
+
+/// Claude Code's permission dialog: a dialog on screen (not the question quoted above a free input line) with the
+/// "proceed" question, or the numbered list with the cursor on `1. Yes`.
+fn asks_permission(screen: &str) -> bool {
+    classify(screen) == Screen::Dialog
+        && (screen.contains("Do you want to proceed?")
+            || screen.lines().filter_map(cursor).any(|c| c.starts_with("1. Yes")))
 }
 
 /// `claude logs` is the raw terminal stream: drop escape sequences and carriage returns.
@@ -673,7 +715,151 @@ pub fn run(ctx: &Ctx, who: &str, command: &[String]) -> Result<i32> {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    //! Fake tmux and claude programs for tests here and in `web`, so no test reaches a real session.
+    use super::*;
+    use crate::core::testing::Env;
+
+    pub(crate) struct Fake {
+        pub(crate) dir: PathBuf,
+        pub(crate) tmux: PathBuf,
+        pub(crate) claude: PathBuf,
+    }
+
+    /// Fake tmux: logs each call (NUL-separated args) to calls/NNNN; `has-session` succeeds when `session` exists;
+    /// `list-windows` prints `windows`; `display-message` prints `alive` or fails without it; `capture-pane` prints
+    /// screens/1, screens/2, ... (the last one repeats) or fails when `dead` exists. Fake claude logs its cwd, args
+    /// and CREWHALL_WORKER, and prints what `--bg` and `logs` print.
+    pub(crate) fn fake(e: &Env, screens: &[&str]) -> Fake {
+        let dir = e.ctx.root.parent().unwrap().join("fake");
+        fs::create_dir_all(dir.join("calls")).unwrap();
+        fs::create_dir_all(dir.join("screens")).unwrap();
+        for (i, s) in screens.iter().enumerate() {
+            fs::write(dir.join("screens").join((i + 1).to_string()), s).unwrap();
+        }
+        let d = dir.display();
+        let tmux = dir.join("tmux");
+        script(
+            &tmux,
+            &format!(
+                r#"#!/bin/sh
+d='{d}'
+n=$(ls "$d/calls" | wc -l)
+printf '%s\0' "$@" > "$d/calls/$(printf %04d "$n")"
+case "$1" in
+  has-session) [ -e "$d/session" ] || exit 1 ;;
+  list-windows) [ -e "$d/windows" ] && cat "$d/windows" ;;
+  display-message) [ -e "$d/alive" ] || exit 1; cat "$d/alive" ;;
+  capture-pane)
+    [ -e "$d/dead" ] && exit 1
+    i=$(cat "$d/cap" 2>/dev/null || echo 0); i=$((i+1)); echo "$i" > "$d/cap"
+    [ -e "$d/screens/$i" ] || i=$(ls "$d/screens" | sort -n | tail -1)
+    cat "$d/screens/$i" ;;
+esac
+exit 0
+"#
+            ),
+        );
+        let claude = dir.join("claude");
+        script(
+            &claude,
+            &format!(
+                r#"#!/bin/sh
+d='{d}'
+pwd > "$d/claude.pwd"
+printf '%s\0' "$@" > "$d/claude.args"
+printf '%s' "$CREWHALL_WORKER" > "$d/claude.env"
+case "$1" in
+  --bg) echo 'Starting background service…'; echo 'backgrounded · abc12345 · Eve' ;;
+  logs) printf '\033[1mold\033[0m\nfirst\r\nsecond\n' ;;
+esac
+exit 0
+"#
+            ),
+        );
+        Fake { dir, tmux, claude }
+    }
+
+    /// Written by a child `sh`, never through a file this process holds open: a test thread forking meanwhile
+    /// would carry the open file into its child, and running the script would then fail with "Text file busy".
+    fn script(path: &Path, body: &str) {
+        let mut sh = Command::new("sh")
+            .arg("-c")
+            .arg(r#"cat > "$0" && chmod 755 "$0""#)
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success(), "writing {}", path.display());
+    }
+
+    /// Tools whose programs do not exist: every tmux or claude call fails, and nothing real is ever started.
+    pub(crate) fn no_tools() -> Tools {
+        Tools {
+            tmux: Some(PathBuf::from("/nonexistent/tmux")),
+            claude: PathBuf::from("/nonexistent/claude"),
+            exe: PathBuf::from("/nonexistent/crewhall"),
+            ready: Duration::from_millis(50),
+            poll: Duration::from_millis(5),
+        }
+    }
+
+    impl Fake {
+        pub(crate) fn tools(&self, with_tmux: bool) -> Tools {
+            Tools {
+                tmux: with_tmux.then(|| self.tmux.clone()),
+                claude: self.claude.clone(),
+                exe: PathBuf::from("/opt/crew hall/crewhall"),
+                ready: Duration::from_secs(2),
+                poll: Duration::from_millis(5),
+            }
+        }
+        pub(crate) fn touch(&self, name: &str, body: &str) {
+            fs::write(self.dir.join(name), body).unwrap();
+        }
+        pub(crate) fn calls(&self) -> Vec<Vec<String>> {
+            let mut names: Vec<_> = fs::read_dir(self.dir.join("calls"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            names.sort();
+            names
+                .iter()
+                .map(|p| nul_split(&fs::read_to_string(p).unwrap()))
+                .collect()
+        }
+        /// The keys sent, in order: a key name, or `text:<typed text>` for `send-keys -l`.
+        pub(crate) fn keys(&self) -> Vec<String> {
+            self.calls()
+                .into_iter()
+                .filter(|c| c[0] == "send-keys")
+                .map(|c| {
+                    let last = c.last().unwrap().clone();
+                    if c.iter().any(|a| a == "-l") {
+                        format!("text:{last}")
+                    } else {
+                        last
+                    }
+                })
+                .collect()
+        }
+        pub(crate) fn claude_args(&self) -> Vec<String> {
+            nul_split(&fs::read_to_string(self.dir.join("claude.args")).unwrap())
+        }
+        pub(crate) fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.dir.join(name)).unwrap()
+        }
+    }
+
+    fn nul_split(s: &str) -> Vec<String> {
+        s.split('\0').filter(|a| !a.is_empty()).map(String::from).collect()
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::testing::{Fake, fake};
     use super::*;
     use crate::core::testing::{Env, add_worker, env};
     use crate::core::{self, load_crew, save_crew, update_tasks};
@@ -733,123 +919,6 @@ mod tests {
 ";
     const STARTING: &str = " ▐▛███▛█   Claude Code v2.1.332\n";
     const SHELL_PROMPT: &str = "~/projects/x ❯ \n";
-
-    struct Fake {
-        dir: PathBuf,
-        tmux: PathBuf,
-        claude: PathBuf,
-    }
-
-    /// Fake tmux: logs each call (NUL-separated args) to calls/NNNN; `has-session` succeeds when `session` exists;
-    /// `list-windows` prints `windows`; `display-message` prints `alive` or fails without it; `capture-pane` prints
-    /// screens/1, screens/2, ... (the last one repeats) or fails when `dead` exists. Fake claude logs its cwd, args
-    /// and CREWHALL_WORKER, and prints what `--bg` and `logs` print.
-    fn fake(e: &Env, screens: &[&str]) -> Fake {
-        let dir = e.ctx.root.parent().unwrap().join("fake");
-        fs::create_dir_all(dir.join("calls")).unwrap();
-        fs::create_dir_all(dir.join("screens")).unwrap();
-        for (i, s) in screens.iter().enumerate() {
-            fs::write(dir.join("screens").join((i + 1).to_string()), s).unwrap();
-        }
-        let d = dir.display();
-        let tmux = dir.join("tmux");
-        script(
-            &tmux,
-            &format!(
-                r#"#!/bin/sh
-d='{d}'
-n=$(ls "$d/calls" | wc -l)
-printf '%s\0' "$@" > "$d/calls/$(printf %04d "$n")"
-case "$1" in
-  has-session) [ -e "$d/session" ] || exit 1 ;;
-  list-windows) [ -e "$d/windows" ] && cat "$d/windows" ;;
-  display-message) [ -e "$d/alive" ] || exit 1; cat "$d/alive" ;;
-  capture-pane)
-    [ -e "$d/dead" ] && exit 1
-    i=$(cat "$d/cap" 2>/dev/null || echo 0); i=$((i+1)); echo "$i" > "$d/cap"
-    [ -e "$d/screens/$i" ] || i=$(ls "$d/screens" | sort -n | tail -1)
-    cat "$d/screens/$i" ;;
-esac
-exit 0
-"#
-            ),
-        );
-        let claude = dir.join("claude");
-        script(
-            &claude,
-            &format!(
-                r#"#!/bin/sh
-d='{d}'
-pwd > "$d/claude.pwd"
-printf '%s\0' "$@" > "$d/claude.args"
-printf '%s' "$CREWHALL_WORKER" > "$d/claude.env"
-case "$1" in
-  --bg) echo 'Starting background service…'; echo 'backgrounded · abc12345 · Eve' ;;
-  logs) printf '\033[1mold\033[0m\nfirst\r\nsecond\n' ;;
-esac
-exit 0
-"#
-            ),
-        );
-        Fake { dir, tmux, claude }
-    }
-
-    fn script(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    impl Fake {
-        fn tools(&self, with_tmux: bool) -> Tools {
-            Tools {
-                tmux: with_tmux.then(|| self.tmux.clone()),
-                claude: self.claude.clone(),
-                exe: PathBuf::from("/opt/crew hall/crewhall"),
-                ready: Duration::from_secs(2),
-                poll: Duration::from_millis(5),
-            }
-        }
-        fn touch(&self, name: &str, body: &str) {
-            fs::write(self.dir.join(name), body).unwrap();
-        }
-        fn calls(&self) -> Vec<Vec<String>> {
-            let mut names: Vec<_> = fs::read_dir(self.dir.join("calls"))
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .collect();
-            names.sort();
-            names
-                .iter()
-                .map(|p| nul_split(&fs::read_to_string(p).unwrap()))
-                .collect()
-        }
-        /// The keys sent, in order: a key name, or `text:<typed text>` for `send-keys -l`.
-        fn keys(&self) -> Vec<String> {
-            self.calls()
-                .into_iter()
-                .filter(|c| c[0] == "send-keys")
-                .map(|c| {
-                    let last = c.last().unwrap().clone();
-                    if c.iter().any(|a| a == "-l") {
-                        format!("text:{last}")
-                    } else {
-                        last
-                    }
-                })
-                .collect()
-        }
-        fn claude_args(&self) -> Vec<String> {
-            nul_split(&fs::read_to_string(self.dir.join("claude.args")).unwrap())
-        }
-        fn read(&self, name: &str) -> String {
-            fs::read_to_string(self.dir.join(name)).unwrap()
-        }
-    }
-
-    fn nul_split(s: &str) -> Vec<String> {
-        s.split('\0').filter(|a| !a.is_empty()).map(String::from).collect()
-    }
 
     fn after<'a>(args: &'a [String], flag: &str) -> &'a str {
         let i = args
@@ -1147,6 +1216,78 @@ exit 0
         record(&e, None, Some("abc12345"));
         let err = send_with(&e.ctx, &f.tools(true), "eve", "hi").unwrap_err();
         assert!(format!("{err:#}").contains("claude attach abc12345"), "{err:#}");
+    }
+
+    // What Claude Code draws for an edit (no "proceed" line, only the numbered list).
+    const EDIT_PERMISSION: &str = " Edit file src/x.rs
+ Do you want to make this edit to x.rs?
+ ❯ 1. Yes
+   2. Yes, allow all edits during this session
+   3. No, and tell Claude what to do differently
+";
+
+    #[test]
+    fn a_permission_dialog_is_told_apart_from_other_screens() {
+        assert!(asks_permission(PERMISSION));
+        assert!(asks_permission(EDIT_PERMISSION));
+        // The question quoted in the conversation above a free input line is not a dialog.
+        let quoted = format!("● The page asks \"Do you want to proceed?\"\n{HISTORY}");
+        for plain in [HISTORY, SUGGESTION, STARTING, SHELL_PROMPT, TRUST_NO, &quoted] {
+            assert!(!asks_permission(plain), "{plain}");
+        }
+    }
+
+    #[test]
+    fn allow_sends_1_and_deny_sends_escape_to_a_permission_dialog() {
+        for (allow, key, dialog) in [(true, "1", PERMISSION), (false, "Escape", EDIT_PERMISSION)] {
+            let e = env();
+            eve(&e);
+            let f = fake(&e, &[dialog, HISTORY]);
+            record(&e, Some("crewhall:eve"), None);
+            answer_permission_with(&e.ctx, &f.tools(true), "Eve", allow).unwrap();
+            assert_eq!(f.keys(), vec![key]);
+            let sent = f.calls().into_iter().find(|c| c[0] == "send-keys").unwrap();
+            assert_eq!(sent, vec!["send-keys", "-t", "=crewhall:=eve", key]);
+            let caps: Vec<_> = f.calls().into_iter().filter(|c| c[0] == "capture-pane").collect();
+            assert_eq!(caps.len(), 2, "captured before and after the key");
+        }
+    }
+
+    #[test]
+    fn a_screen_without_a_permission_dialog_gets_no_keys() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[HISTORY]);
+        record(&e, Some("crewhall:eve"), None);
+        for allow in [true, false] {
+            let err = answer_permission_with(&e.ctx, &f.tools(true), "eve", allow).unwrap_err();
+            assert!(format!("{err:#}").contains("no permission dialog"), "{err:#}");
+        }
+        assert!(f.keys().is_empty());
+    }
+
+    #[test]
+    fn a_dialog_that_stays_open_is_an_error() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[PERMISSION, PERMISSION]);
+        record(&e, Some("crewhall:eve"), None);
+        let err = answer_permission_with(&e.ctx, &f.tools(true), "eve", true).unwrap_err();
+        assert!(format!("{err:#}").contains("still"), "{err:#}");
+        assert_eq!(f.keys(), vec!["1"]);
+    }
+
+    #[test]
+    fn a_background_session_or_no_session_is_refused_without_touching_tmux() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[PERMISSION]);
+        let err = answer_permission_with(&e.ctx, &f.tools(true), "eve", true).unwrap_err();
+        assert!(format!("{err:#}").contains("no session"), "{err:#}");
+        record(&e, None, Some("abc12345"));
+        let err = answer_permission_with(&e.ctx, &f.tools(true), "eve", true).unwrap_err();
+        assert!(format!("{err:#}").contains("claude attach abc12345"), "{err:#}");
+        assert!(f.calls().is_empty());
     }
 
     #[test]
