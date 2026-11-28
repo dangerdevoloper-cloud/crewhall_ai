@@ -15,7 +15,9 @@
 //!   tasks.json             one record per task
 //!   briefs/<task>-<slug>.md
 //!   inbox/<id>.json        one message per file
-//!   .run/                  runtime, git-ignored: state/<worker>.json, claims.json, locks/, gates/
+//!   settings.toml          mode, budget, language, schedules (D2, D14)
+//!   .run/                  runtime, git-ignored: state/<worker>.json, claims.json, locks/, gates/,
+//!                          usage/<date>.json, frozen.json, sessions.json
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -134,6 +136,10 @@ pub enum MessageKind {
     Assign,
     Handover,
     SendBack,
+    /// A request the hook blocked because only the owner may do it (D3).
+    OwnerOnly,
+    /// Something the owner should know at once: main red, budget reached, a worker died (D14).
+    Alert,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -224,4 +230,112 @@ pub struct GateResult {
     /// Why it is red when no step ran (e.g. a merge conflict).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Who decides permissions, reviews, gates and merges (D2).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// The owner decides (the default: safe by default).
+    #[default]
+    Ask,
+    /// The conductor decides and logs each decision; the owner-only list stays the owner's.
+    Auto,
+}
+
+/// `crew/settings.toml`. Every field has a default, so an empty file is valid.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub mode: Mode,
+    /// The language the conductor uses with the owner, e.g. "en" or "Banglish".
+    pub language: String,
+    /// Tokens per day for the whole crew; none means no ceiling (D14.3).
+    pub daily_token_budget: Option<u64>,
+    /// Tokens per day for one worker.
+    pub worker_token_budget: Option<u64>,
+    /// A worker whose context is at least this full is refreshed (D14.4).
+    pub context_refresh_pct: u8,
+    /// Days between specialist runs (D8).
+    pub specialist_every_days: u32,
+    /// Refuse heavy jobs below this much free disk, in GB.
+    pub min_free_disk_gb: u64,
+    /// tmux session that holds the worker windows.
+    pub tmux_session: String,
+    /// Send notifications through the Telegram bot when it is configured (D15).
+    pub telegram: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mode: Mode::Ask,
+            language: "en".into(),
+            daily_token_budget: None,
+            worker_token_budget: None,
+            context_refresh_pct: 90,
+            specialist_every_days: 1,
+            min_free_disk_gb: 5,
+            tmux_session: "crewhall".into(),
+            telegram: false,
+        }
+    }
+}
+
+/// `.run/frozen.json`: merges stop while main is red (D14.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Frozen {
+    pub since: String,
+    pub reason: String,
+    /// The main sha that was red.
+    pub sha: String,
+}
+
+/// `.run/usage/<YYYY-MM-DD>.json`: tokens counted per worker per day.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Usage {
+    #[serde(default)]
+    pub workers: std::collections::BTreeMap<String, WorkerUsage>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WorkerUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// The last context size seen, in tokens, and the model's window, for D14.4.
+    pub context_tokens: u64,
+    pub context_window: u64,
+}
+
+impl WorkerUsage {
+    /// Tokens that count against a budget: everything except cache reads, which are billed at a fraction.
+    pub fn billable(&self) -> u64 {
+        self.input_tokens + self.output_tokens + self.cache_write_tokens
+    }
+}
+
+/// `.run/sessions.json`: the live session of each worker as Crewhall launched it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Sessions {
+    #[serde(default)]
+    pub sessions: Vec<SessionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionRecord {
+    pub worker: String,
+    /// `<tmux session>:<window>` when the worker runs in tmux; none for a background agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_target: Option<String>,
+    pub cli: String,
+    pub worktree: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    pub started: String,
 }
