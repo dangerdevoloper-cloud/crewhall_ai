@@ -1,10 +1,326 @@
 //! `crewhall init`: create crew/ from templates, detect the gate steps, create the config home. Owner: Cole.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use crate::brief;
 use crate::cli::InitArgs;
 use crate::ctx::Ctx;
+use crate::model::{GateConfig, GateStep};
+use crate::store;
 
-pub fn run(_ctx: &Ctx, _args: &InitArgs) -> Result<()> {
-    bail!("not built yet: init")
+/// `crew/` files written from the templates: (file name, contents).
+const CREW_FILES: [(&str, &str); 8] = [
+    ("protocol.md", include_str!("../templates/protocol.md")),
+    ("brief-template.md", brief::TEMPLATE),
+    ("decisions.md", include_str!("../templates/decisions.md")),
+    ("tracker.md", include_str!("../templates/tracker.md")),
+    ("now.md", include_str!("../templates/now.md")),
+    ("lessons.md", include_str!("../templates/lessons.md")),
+    ("crew.toml", include_str!("../templates/crew.toml")),
+    (".gitignore", include_str!("../templates/gitignore")),
+];
+
+/// Universal files in the config home (D18): created when missing, never overwritten, not even with `--force`.
+const HOME_FILES: [(&str, &str); 2] = [
+    ("owner.toml", include_str!("../templates/owner.toml")),
+    ("lessons.md", include_str!("../templates/lessons.md")),
+];
+
+/// The step a repository with no known stack gets: red until the owner writes real steps.
+const SETUP_STEP: &str = "echo 'Add your gate steps to crew/gate.toml' >&2; exit 1";
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub created: Vec<PathBuf>,
+    pub skipped: Vec<PathBuf>,
+    /// Stacks found in the root, e.g. "cargo", "npm".
+    pub detected: Vec<String>,
+}
+
+pub fn run(ctx: &Ctx, args: &InitArgs) -> Result<()> {
+    let r = init(ctx, args.force)?;
+    let show = |p: &PathBuf| p.strip_prefix(&ctx.root).unwrap_or(p).display().to_string();
+    for p in &r.created {
+        println!("created  {}", show(p));
+    }
+    for p in &r.skipped {
+        println!("skipped  {} (exists)", show(p));
+    }
+    if r.detected.is_empty() {
+        println!("detected nothing: edit crew/gate.toml, its setup step stays red until you do");
+    } else {
+        println!("detected {}", r.detected.join(", "));
+    }
+    Ok(())
+}
+
+/// Safe to run twice: an existing file is skipped unless `force`, and the config home is never overwritten.
+pub fn init(ctx: &Ctx, force: bool) -> Result<Report> {
+    let mut r = Report::default();
+    for dir in [ctx.crew.clone(), ctx.briefs_dir(), ctx.inbox_dir()] {
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            r.created.push(dir);
+        }
+    }
+    for (name, text) in CREW_FILES {
+        write_file(&mut r, &ctx.crew.join(name), text, force)?;
+    }
+    let (detected, steps) = detect(&ctx.root)?;
+    r.detected = detected;
+    let gate = toml::to_string_pretty(&GateConfig { steps })?;
+    write_file(&mut r, &ctx.gate_file(), &gate, force)?;
+    for (name, text) in HOME_FILES {
+        write_file(&mut r, &ctx.config_home.join(name), text, false)?;
+    }
+    Ok(r)
+}
+
+fn write_file(r: &mut Report, path: &Path, text: &str, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        r.skipped.push(path.to_path_buf());
+        return Ok(());
+    }
+    store::write_atomic(path, text.as_bytes())?;
+    r.created.push(path.to_path_buf());
+    Ok(())
+}
+
+/// The stacks in `root` and their gate steps. A step name already taken by an earlier stack gets the stack as a
+/// prefix (`go-test`), because gate logs are named after the step.
+fn detect(root: &Path) -> Result<(Vec<String>, Vec<GateStep>)> {
+    let mut stacks: Vec<(&str, Vec<(String, String)>)> = vec![];
+    let cmd = |name: &str, run: &str| (name.to_string(), run.to_string());
+    if root.join("Cargo.toml").exists() {
+        stacks.push((
+            "cargo",
+            vec![
+                cmd("fmt", "cargo fmt --check"),
+                cmd("clippy", "cargo clippy --all-targets -- -D warnings"),
+                cmd("test", "cargo test"),
+            ],
+        ));
+    }
+    let pkg = root.join("package.json");
+    if pkg.exists() {
+        let text = fs::read_to_string(&pkg).with_context(|| format!("reading {}", pkg.display()))?;
+        let json: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", pkg.display()))?;
+        let scripts = &json["scripts"];
+        let steps = ["build", "lint", "typecheck", "test"]
+            .into_iter()
+            .filter(|s| scripts.get(s).is_some())
+            .map(|s| cmd(s, &format!("npm run {s}")))
+            .collect();
+        stacks.push(("npm", steps));
+    }
+    if root.join("go.mod").exists() {
+        stacks.push((
+            "go",
+            vec![
+                cmd("build", "go build ./..."),
+                cmd("vet", "go vet ./..."),
+                cmd("test", "go test ./..."),
+            ],
+        ));
+    }
+    if root.join("pyproject.toml").exists() {
+        stacks.push(("python", vec![cmd("test", "python -m pytest")]));
+    }
+
+    let mut steps: Vec<GateStep> = vec![];
+    for (stack, list) in &stacks {
+        for (name, run) in list {
+            let name = if steps.iter().any(|s| &s.name == name) {
+                format!("{stack}-{name}")
+            } else {
+                name.clone()
+            };
+            steps.push(GateStep {
+                name,
+                run: run.clone(),
+                timeout_secs: 1800,
+            });
+        }
+    }
+    if steps.is_empty() {
+        steps.push(GateStep {
+            name: "setup".into(),
+            run: SETUP_STEP.into(),
+            timeout_secs: 1800,
+        });
+    }
+    Ok((stacks.iter().map(|(s, _)| s.to_string()).collect(), steps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{load_crew, testing::env};
+    use crate::model::GateConfig;
+    use crate::store::read_toml;
+    use std::fs;
+
+    const CREW_FILES: [&str; 9] = [
+        "protocol.md",
+        "brief-template.md",
+        "decisions.md",
+        "tracker.md",
+        "now.md",
+        "lessons.md",
+        "crew.toml",
+        ".gitignore",
+        "gate.toml",
+    ];
+
+    fn steps(ctx: &Ctx) -> Vec<(String, String)> {
+        let g: GateConfig = read_toml(&ctx.gate_file()).unwrap();
+        g.steps.into_iter().map(|s| (s.name, s.run)).collect()
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn a_fresh_init_creates_every_file_and_folder() {
+        let e = env();
+        fs::remove_dir_all(&e.ctx.crew).unwrap();
+        let r = init(&e.ctx, false).unwrap();
+        for f in CREW_FILES {
+            assert!(e.ctx.crew.join(f).is_file(), "{f}");
+            assert!(r.created.contains(&e.ctx.crew.join(f)), "{f}");
+        }
+        assert!(e.ctx.briefs_dir().is_dir());
+        assert!(e.ctx.inbox_dir().is_dir());
+        assert_eq!(fs::read_to_string(e.ctx.crew.join(".gitignore")).unwrap(), ".run/\n");
+        assert!(load_crew(&e.ctx).unwrap().workers.is_empty());
+        e.ctx.require_init().unwrap();
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_cargo_repo_gets_the_three_cargo_steps() {
+        let e = env();
+        fs::write(e.ctx.root.join("Cargo.toml"), "[package]\n").unwrap();
+        let r = init(&e.ctx, false).unwrap();
+        assert_eq!(r.detected, vec!["cargo"]);
+        assert_eq!(
+            steps(&e.ctx),
+            pairs(&[
+                ("fmt", "cargo fmt --check"),
+                ("clippy", "cargo clippy --all-targets -- -D warnings"),
+                ("test", "cargo test"),
+            ])
+        );
+    }
+
+    #[test]
+    fn package_json_gets_only_the_scripts_it_has() {
+        let e = env();
+        fs::write(
+            e.ctx.root.join("package.json"),
+            r#"{"name": "x", "scripts": {"test": "vitest", "lint": "eslint .", "dev": "vite"}}"#,
+        )
+        .unwrap();
+        init(&e.ctx, false).unwrap();
+        assert_eq!(
+            steps(&e.ctx),
+            pairs(&[("lint", "npm run lint"), ("test", "npm run test")])
+        );
+    }
+
+    #[test]
+    fn several_stacks_get_all_their_steps_with_unique_names() {
+        let e = env();
+        fs::write(e.ctx.root.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(e.ctx.root.join("go.mod"), "module x\n").unwrap();
+        fs::write(e.ctx.root.join("pyproject.toml"), "[project]\n").unwrap();
+        let r = init(&e.ctx, false).unwrap();
+        assert_eq!(r.detected, vec!["cargo", "go", "python"]);
+        assert_eq!(
+            steps(&e.ctx),
+            pairs(&[
+                ("fmt", "cargo fmt --check"),
+                ("clippy", "cargo clippy --all-targets -- -D warnings"),
+                ("test", "cargo test"),
+                ("build", "go build ./..."),
+                ("vet", "go vet ./..."),
+                ("go-test", "go test ./..."),
+                ("python-test", "python -m pytest"),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_empty_repo_gets_a_red_setup_step() {
+        let e = env();
+        let r = init(&e.ctx, false).unwrap();
+        assert!(r.detected.is_empty());
+        let s = steps(&e.ctx);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, "setup");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&s[0].1)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn a_second_run_creates_nothing_and_keeps_edits() {
+        let e = env();
+        init(&e.ctx, false).unwrap();
+        fs::write(e.ctx.crew.join("now.md"), "# Now\n\nedited\n").unwrap();
+        fs::write(e.ctx.root.join("Cargo.toml"), "[package]\n").unwrap();
+        let r = init(&e.ctx, false).unwrap();
+        assert!(r.created.is_empty(), "{:?}", r.created);
+        assert!(r.skipped.contains(&e.ctx.crew.join("now.md")));
+        assert_eq!(
+            fs::read_to_string(e.ctx.crew.join("now.md")).unwrap(),
+            "# Now\n\nedited\n"
+        );
+        assert_eq!(steps(&e.ctx)[0].0, "setup");
+    }
+
+    #[test]
+    fn force_rewrites_the_crew_files_but_never_the_config_home() {
+        let e = env();
+        init(&e.ctx, false).unwrap();
+        fs::write(e.ctx.crew.join("now.md"), "edited\n").unwrap();
+        fs::write(e.ctx.config_home.join("owner.toml"), "language = \"bn\"\n").unwrap();
+        fs::write(e.ctx.root.join("Cargo.toml"), "[package]\n").unwrap();
+        init(&e.ctx, true).unwrap();
+        assert!(
+            fs::read_to_string(e.ctx.crew.join("now.md"))
+                .unwrap()
+                .contains("## Goal")
+        );
+        assert_eq!(steps(&e.ctx)[0].0, "fmt");
+        assert_eq!(
+            fs::read_to_string(e.ctx.config_home.join("owner.toml")).unwrap(),
+            "language = \"bn\"\n"
+        );
+    }
+
+    #[test]
+    fn the_config_home_is_created_once_and_left_alone() {
+        let e = env();
+        assert!(e.ctx.config_home.starts_with(e.ctx.root.parent().unwrap()));
+        let r = init(&e.ctx, false).unwrap();
+        let owner = e.ctx.config_home.join("owner.toml");
+        let lessons = e.ctx.config_home.join("lessons.md");
+        assert!(r.created.contains(&owner) && r.created.contains(&lessons));
+        assert!(fs::read_to_string(&owner).unwrap().contains("language = \"en\""));
+        assert!(fs::read_to_string(&owner).unwrap().contains('#'));
+
+        fs::write(&lessons, "my lessons\n").unwrap();
+        let r = init(&e.ctx, false).unwrap();
+        assert!(r.skipped.contains(&owner) && r.skipped.contains(&lessons));
+        assert_eq!(fs::read_to_string(&lessons).unwrap(), "my lessons\n");
+    }
 }
