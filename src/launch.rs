@@ -369,7 +369,13 @@ fn write_settings(ctx: &Ctx, t: &Tools, w: &Worker) -> Result<PathBuf> {
         hooks.insert(ev.to_string(), json!([entry]));
     }
     let path = ctx.run_dir().join("settings").join(format!("{}.json", w.id));
-    store::write_json(&path, &json!({"env": {"CREWHALL_WORKER": w.id}, "hooks": hooks}))?;
+    // The crew's own commands are guarded by the hook and spend no tokens; asking the owner for each would only
+    // stall the worker. Everything else follows the mode (D2).
+    let permissions = json!({"allow": ["Bash(crewhall:*)", format!("Bash({exe}:*)")]});
+    store::write_json(
+        &path,
+        &json!({"env": {"CREWHALL_WORKER": w.id}, "hooks": hooks, "permissions": permissions}),
+    )?;
     Ok(path)
 }
 
@@ -974,6 +980,7 @@ exit 0
             assert_eq!(cmd, format!("'/opt/crew hall/crewhall' hook {ev}"));
         }
         assert_eq!(json["hooks"]["PreToolUse"][0]["matcher"], "*");
+        assert_eq!(json["permissions"]["allow"][0], "Bash(crewhall:*)");
 
         // Trust (Down onto "Yes", Enter), Escape the popup, clear the suggestion, then type.
         assert_eq!(
