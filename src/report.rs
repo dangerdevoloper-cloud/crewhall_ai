@@ -40,6 +40,8 @@ pub struct TaskView {
     pub state: String,
     pub sha: Option<String>,
     pub updated: String,
+    /// The brief's path, relative to the repository root.
+    pub brief: String,
 }
 
 /// Something only the owner can settle, or that waits for the owner in "ask me" mode.
@@ -65,6 +67,8 @@ pub struct Report {
     pub waiting: Vec<WaitItem>,
     pub last_gate: Option<GateResult>,
     pub frozen: Option<Frozen>,
+    /// How full the conductor's own context is, from today's usage (the hooks count the conductor too).
+    pub conductor_context_pct: Option<u8>,
 }
 
 fn run_state_name(s: RunState) -> &'static str {
@@ -186,6 +190,7 @@ pub fn build(ctx: &Ctx) -> Result<Report> {
             state: task_state_name(t.state).into(),
             sha: t.sha,
             updated: t.updated,
+            brief: t.brief,
         })
         .collect();
 
@@ -258,6 +263,7 @@ pub fn build(ctx: &Ctx) -> Result<Report> {
         waiting,
         last_gate: store::read_json::<Option<GateResult>>(&ctx.gates_dir().join("latest.json"))?,
         frozen: load_frozen(ctx)?,
+        conductor_context_pct: usage.workers.get("conductor").and_then(context_pct),
     })
 }
 
