@@ -106,6 +106,7 @@ step "hand-overs, review"
 "$bin" handover R1 --from Ava --sha "$sha1" --what "a.txt greets a friend" --ran "npm test: 1 suite passed, 0 failed" --not-run "nothing" --found "nothing" --shared "nothing" --screens "none: no UI"
 "$bin" handover R2 --from Ben --sha "$sha2" --what "b.txt added" --ran "npm test: 1 suite passed, 0 failed" --not-run "nothing" --found "nothing" --shared "nothing" --screens "none: no UI"
 "$bin" inbox list --for conductor --unread
+expect_fail env CREWHALL_WORKER=ava "$bin" accept R1
 "$bin" accept R1
 "$bin" accept R2
 "$bin" status
