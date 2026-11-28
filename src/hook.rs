@@ -20,6 +20,9 @@ const PRE_COMPACT: &str = "When summarising, keep: task ids and states, decision
                            and need not be kept.\n";
 /// What PermissionRequest prints in "conductor decides" mode (phase 0, 1.6).
 const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
+/// How much of the universal lessons a starting conductor reads.
+const LESSON_CHARS: usize = 2000;
+
 /// How much of crew/now.md a starting conductor reads.
 const NOW_CHARS: usize = 4000;
 /// How many unread messages a starting worker sees by their first line.
@@ -462,9 +465,19 @@ fn memory(ctx: &Ctx, worker: &str, out: &mut Outcome) -> String {
         let now = std::fs::read_to_string(ctx.crew.join("now.md"))
             .map(|t| t.chars().take(NOW_CHARS).collect::<String>())
             .unwrap_or_else(|_| "(none yet)".to_string());
+        // Universal memory (D18): the owner's language and the lessons that hold in every project.
+        let language = std::fs::read_to_string(ctx.config_home.join("owner.toml"))
+            .ok()
+            .and_then(|t| t.parse::<toml::Table>().ok())
+            .and_then(|t| t.get("language").and_then(|v| v.as_str()).map(String::from))
+            .unwrap_or_else(|| "en".into());
+        let lessons = std::fs::read_to_string(ctx.config_home.join("lessons.md"))
+            .map(|t| t.chars().take(LESSON_CHARS).collect::<String>())
+            .unwrap_or_default();
         return format!(
-            "Crewhall: you are the conductor. Mode: {mode}.\nCrewhall: {count}.\nRead crew/decisions.md before \
-             deciding.\n\ncrew/now.md:\n{now}\n"
+            "Crewhall: you are the conductor. Mode: {mode}.\nCrewhall: talk to the owner in {language}, every \
+             message.\nCrewhall: {count}.\nRead crew/decisions.md before deciding.\n\ncrew/now.md:\n{now}\n\nLessons \
+             for every project:\n{lessons}\n"
         );
     }
     let mut text = match open_task(ctx, worker, out) {
@@ -835,6 +848,7 @@ mod tests {
         .unwrap();
         let c = decide(&start, "conductor", Some(&e.ctx)).stdout;
         assert!(c.contains("Mode: ask"), "{c}");
+        assert!(c.contains("talk to the owner in en"), "{c}");
         assert!(c.contains("NEXT-MERGE-R7"), "{c}");
         assert!(c.contains("Read crew/decisions.md before deciding."), "{c}");
         assert!(

@@ -65,6 +65,30 @@ pub fn run(ctx: &Ctx, args: &InitArgs) -> Result<()> {
 }
 
 /// Safe to run twice: an existing file is skipped unless `force`, and the config home is never overwritten.
+/// The first draft of the topic index (D5, D14.6): one row per top-level folder git tracks, with its file count,
+/// for the conductor to describe in a line each. The conductor opens a topic only when the work needs it.
+fn topics_draft(root: &Path) -> String {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let files = crate::git::run(root, &["ls-files"]).unwrap_or_default();
+    for f in files.lines() {
+        let top = f.split('/').next().unwrap_or(f);
+        if f.contains('/') && !top.starts_with('.') && top != "crew" {
+            *counts.entry(top.to_string()).or_default() += 1;
+        }
+    }
+    let mut out = String::from(
+        "# Topics\n\nThe map of this project. One line per area: what it is and where to start reading. The conductor\n\
+         reads this, then only the area a task needs.\n\n| Area | Files | What it is |\n|---|---|---|\n",
+    );
+    for (dir, n) in &counts {
+        out.push_str(&format!("| `{dir}/` | {n} | |\n"));
+    }
+    if counts.is_empty() {
+        out.push_str("| (no folders yet) | | |\n");
+    }
+    out
+}
+
 pub fn init(ctx: &Ctx, force: bool) -> Result<Report> {
     let mut r = Report::default();
     for dir in [ctx.crew.clone(), ctx.briefs_dir(), ctx.inbox_dir()] {
@@ -81,6 +105,7 @@ pub fn init(ctx: &Ctx, force: bool) -> Result<Report> {
     }
     let settings = toml::to_string_pretty(&crate::model::Settings::default())?;
     write_file(&mut r, &ctx.crew.join("settings.toml"), &settings, false)?;
+    write_file(&mut r, &ctx.crew.join("topics.md"), &topics_draft(&ctx.root), false)?;
     let (detected, steps) = detect(&ctx.root)?;
     r.detected = detected;
     let gate = toml::to_string_pretty(&GateConfig { steps })?;
@@ -199,6 +224,18 @@ mod tests {
     }
 
     #[test]
+    fn the_topic_index_lists_tracked_top_level_folders() {
+        let e = env();
+        crate::git::testing::commit_file(&e.ctx.root, "src/a.rs", "a");
+        crate::git::testing::commit_file(&e.ctx.root, "src/b.rs", "b");
+        crate::git::testing::commit_file(&e.ctx.root, "docs/x.md", "x");
+        init(&e.ctx, false).unwrap();
+        let t = fs::read_to_string(e.ctx.crew.join("topics.md")).unwrap();
+        assert!(t.contains("| `src/` | 2 |"), "{t}");
+        assert!(t.contains("| `docs/` | 1 |"), "{t}");
+    }
+
+    #[test]
     fn a_fresh_init_creates_every_file_and_folder() {
         let e = env();
         fs::remove_dir_all(&e.ctx.crew).unwrap();
@@ -313,6 +350,7 @@ mod tests {
         assert_eq!(fs::read_to_string(e.ctx.crew.join("now.md")).unwrap(), "edited\n");
         assert_ne!(fs::read_to_string(e.ctx.crew.join("protocol.md")).unwrap(), "edited\n");
         assert!(e.ctx.crew.join("settings.toml").exists());
+        assert!(e.ctx.crew.join("topics.md").exists());
         assert_eq!(steps(&e.ctx)[0].0, "fmt");
         assert_eq!(
             fs::read_to_string(e.ctx.config_home.join("owner.toml")).unwrap(),
