@@ -117,6 +117,20 @@ git log --oneline -3
 test "$(git rev-parse main)" = "$(git --git-dir="$tmp/origin.git" rev-parse main)" && echo "origin main matches local main"
 "$bin" tracker && cat crew/tracker.md
 
+step "a worker cannot push main, even as a fast-forward"
+cd "$wt_root/ava-r1"
+git checkout -q --detach main && echo "sneaky" > sneaky.txt && git add sneaky.txt && git commit -qm "straight to main"
+if git push origin HEAD:main >"$tmp/out" 2>&1; then echo "UNEXPECTED: push to main went through"; cat "$tmp/out"; exit 1; fi
+grep -qi crewhall "$tmp/out" && echo "refused by the crewhall pre-push lock: $(grep -i crewhall "$tmp/out" | head -1)" || { echo "refused, but not by crewhall:"; cat "$tmp/out"; exit 1; }
+cd "$repo"
+
+step "mode and specialists"
+"$bin" mode
+"$bin" mode auto
+"$bin" specialists due
+"$bin" specialists done code-reviewer
+"$bin" mode ask
+
 step "a red gate cannot merge"
 "$bin" brief new R3 breakage >/dev/null
 fill_brief crew/briefs/r3-breakage.md R3 "a change that breaks the tests"
