@@ -16,10 +16,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use crate::cli::{AssignArgs, GateArgs, NotepadArgs, SendBackArgs, TaskRef};
+use crate::cli::{AssignArgs, CrewAddArgs, GateArgs, LaunchArgs, NotepadArgs, SendBackArgs, TaskRef};
 use crate::ctx::Ctx;
+use crate::launch::Tools;
 use crate::model::{GateResult, Message, MessageKind};
-use crate::{brief, core, gate, launch, report, store, tasks};
+use crate::{brief, core, crew, gate, launch, report, store, tasks};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
@@ -42,17 +43,23 @@ pub struct Response {
 pub fn serve(ctx: &Ctx, a: &NotepadArgs) -> Result<()> {
     let server = tiny_http::Server::http(("127.0.0.1", a.port))
         .map_err(|e| anyhow!("cannot listen on 127.0.0.1:{}: {e}", a.port))?;
-    println!("http://127.0.0.1:{}/", a.port);
+    serve_on(ctx, &server, a.port)
+}
+
+/// The socket loop on a server already bound to 127.0.0.1:`port`.
+fn serve_on(ctx: &Ctx, server: &tiny_http::Server, port: u16) -> Result<()> {
+    let tools = std::sync::Arc::new(Tools::from_env()?);
+    println!("http://127.0.0.1:{port}/");
     // One thread per request, so a long gate run never stalls the page's polling.
     for req in server.incoming_requests() {
         let ctx = ctx.clone();
-        let port = a.port;
-        std::thread::spawn(move || answer(&ctx, port, req));
+        let tools = tools.clone();
+        std::thread::spawn(move || answer(&ctx, &tools, port, req));
     }
     Ok(())
 }
 
-fn answer(ctx: &Ctx, port: u16, mut req: tiny_http::Request) {
+fn answer(ctx: &Ctx, tools: &Tools, port: u16, mut req: tiny_http::Request) {
     {
         let a = NotepadArgs { port };
         let mut body = vec![];
@@ -63,7 +70,7 @@ fn answer(ctx: &Ctx, port: u16, mut req: tiny_http::Request) {
                     .iter()
                     .map(|h| (h.field.as_str().as_str().to_string(), h.value.as_str().to_string()))
                     .collect();
-                handle(ctx, a.port, req.method().as_str(), req.url(), &headers, &body)
+                handle(ctx, tools, a.port, req.method().as_str(), req.url(), &headers, &body)
             }
             Err(e) => error(400, format!("reading the request body: {e}")),
         };
@@ -76,8 +83,17 @@ fn answer(ctx: &Ctx, port: u16, mut req: tiny_http::Request) {
     }
 }
 
-/// Answer one request. `headers` are (name, value) pairs; names match without case.
-pub fn handle(ctx: &Ctx, port: u16, method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Response {
+/// Answer one request. `headers` are (name, value) pairs; names match without case. `tools` are the tmux and
+/// claude programs the session routes use, read from the environment once in `serve`.
+pub fn handle(
+    ctx: &Ctx,
+    tools: &Tools,
+    port: u16,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Response {
     let header = |name: &str| {
         headers
             .iter()
@@ -97,7 +113,7 @@ pub fn handle(ctx: &Ctx, port: u16, method: &str, url: &str, headers: &[(String,
         ("GET", "/") => page("text/html; charset=utf-8", INDEX_HTML),
         ("GET", "/app.css") => page("text/css; charset=utf-8", APP_CSS),
         ("GET", "/app.js") => page("text/javascript; charset=utf-8", APP_JS),
-        _ => match api(ctx, method, path, &q, body) {
+        _ => match api(ctx, tools, method, path, &q, body) {
             Ok(v) => reply(200, &v),
             Err(Fail(status, msg)) => error(status, msg),
         },
@@ -197,8 +213,39 @@ struct SayBody {
     worker: String,
     text: String,
 }
+#[derive(Deserialize)]
+struct PermissionBody {
+    worker: String,
+    allow: bool,
+}
+#[derive(Deserialize)]
+struct CrewAddBody {
+    name: String,
+    cli: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    areas: Vec<String>,
+}
+#[derive(Deserialize)]
+struct LaunchBody {
+    worker: String,
+    #[serde(default)]
+    task: Option<String>,
+}
+#[derive(Deserialize)]
+struct WorkerBody {
+    worker: String,
+}
 
-fn api(ctx: &Ctx, method: &str, path: &str, q: &Query, body: &[u8]) -> Answer {
+/// An optional form field: a blank one counts as left out.
+fn given(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn api(ctx: &Ctx, tools: &Tools, method: &str, path: &str, q: &Query, body: &[u8]) -> Answer {
     match (method, path) {
         ("GET", "/api/report") => to_json(report::build(ctx).map_err(internal)?),
         ("GET", "/api/files") => to_json(list_files(ctx).map_err(internal)?),
@@ -272,11 +319,41 @@ fn api(ctx: &Ctx, method: &str, path: &str, q: &Query, body: &[u8]) -> Answer {
                     .map_err(|_| bad(format!("lines must be a number, not {n:?}")))?,
                 None => 40,
             };
-            Ok(json!({ "text": launch::capture(ctx, q.need("worker")?, lines)? }))
+            Ok(json!({ "text": launch::capture_with(ctx, tools, q.need("worker")?, lines)? }))
         }
         ("POST", "/api/say") => {
             let b: SayBody = parse(body)?;
-            launch::send(ctx, &b.worker, &b.text)?;
+            launch::send_with(ctx, tools, &b.worker, &b.text)?;
+            done()
+        }
+        ("POST", "/api/permission") => {
+            let b: PermissionBody = parse(body)?;
+            launch::answer_permission_with(ctx, tools, &b.worker, b.allow)?;
+            done()
+        }
+        ("POST", "/api/crew/add") => {
+            let b: CrewAddBody = parse(body)?;
+            let a = CrewAddArgs {
+                name: b.name,
+                areas: b.areas,
+                cli: b.cli,
+                model: given(b.model),
+                effort: given(b.effort),
+            };
+            crew::add(ctx, &a)?;
+            done()
+        }
+        ("POST", "/api/launch") => {
+            let b: LaunchBody = parse(body)?;
+            let a = LaunchArgs {
+                worker: b.worker,
+                task: given(b.task),
+            };
+            launch::launch_with(ctx, tools, &a)?;
+            done()
+        }
+        ("POST", "/api/stop") => {
+            launch::stop_with(ctx, tools, &parse::<WorkerBody>(body)?.worker)?;
             done()
         }
         _ => Err(Fail(404, format!("no route {method} {path}"))),
@@ -748,11 +825,15 @@ mod tests {
     use super::*;
     use crate::core::testing::{add_worker, env};
     use crate::core::{self, messages_for};
-    use crate::model::{Message, MessageKind, Mode};
+    use crate::launch::testing::{fake, no_tools};
+    use crate::model::{Message, MessageKind, Mode, SessionRecord, Sessions, Task, TaskState, Worker};
     use serde_json::{Value, json};
     use std::fs;
 
     const PORT: u16 = 7420;
+    /// Claude Code's free input line between its two rules.
+    const READY: &str = "────────────────\n❯ \n────────────────\n";
+    const DIALOG: &str = " Bash command\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel\n";
 
     fn headers(host: &str, crewhall: bool) -> Vec<(String, String)> {
         let mut h = vec![("Host".to_string(), host.to_string())];
@@ -762,13 +843,18 @@ mod tests {
         h
     }
 
+    /// Every test answers with tools whose tmux and claude do not exist, unless it passes a fake.
     fn call(ctx: &Ctx, method: &str, url: &str, body: Value) -> Response {
+        call_with(ctx, &no_tools(), method, url, body)
+    }
+
+    fn call_with(ctx: &Ctx, tools: &Tools, method: &str, url: &str, body: Value) -> Response {
         let bytes = if body.is_null() {
             vec![]
         } else {
             body.to_string().into_bytes()
         };
-        handle(ctx, PORT, method, url, &headers("127.0.0.1:7420", true), &bytes)
+        handle(ctx, tools, PORT, method, url, &headers("127.0.0.1:7420", true), &bytes)
     }
 
     fn json_of(r: &Response) -> Value {
@@ -777,9 +863,19 @@ mod tests {
     }
 
     fn ok(ctx: &Ctx, method: &str, url: &str, body: Value) -> Value {
-        let r = call(ctx, method, url, body);
+        ok_with(ctx, &no_tools(), method, url, body)
+    }
+
+    fn ok_with(ctx: &Ctx, tools: &Tools, method: &str, url: &str, body: Value) -> Value {
+        let r = call_with(ctx, tools, method, url, body);
         assert_eq!(r.status, 200, "{method} {url}: {}", String::from_utf8_lossy(&r.body));
         json_of(&r)
+    }
+
+    /// A 4xx answer with a JSON error message.
+    fn refused(r: &Response, status: u16) -> String {
+        assert_eq!(r.status, status, "{}", String::from_utf8_lossy(&r.body));
+        json_of(r)["error"].as_str().unwrap().to_string()
     }
 
     fn owner_only(ctx: &Ctx) -> String {
@@ -804,19 +900,29 @@ mod tests {
     fn foreign_hosts_bare_posts_and_escaping_paths_are_refused() {
         let e = env();
         let ctx = &e.ctx;
+        let t = &no_tools();
         for host in ["evil.example:7420", "127.0.0.1:9999", "localhost", ""] {
-            let r = handle(ctx, PORT, "GET", "/api/files", &headers(host, true), b"");
+            let r = handle(ctx, t, PORT, "GET", "/api/files", &headers(host, true), b"");
             assert_eq!(r.status, 403, "{host}");
             assert!(json_of(&r)["error"].is_string());
         }
-        let r = handle(ctx, PORT, "GET", "/", &[], b"");
+        let r = handle(ctx, t, PORT, "GET", "/", &[], b"");
         assert_eq!(r.status, 403);
-        let lh = handle(ctx, PORT, "GET", "/api/files", &headers("localhost:7420", false), b"");
+        let lh = handle(
+            ctx,
+            t,
+            PORT,
+            "GET",
+            "/api/files",
+            &headers("localhost:7420", false),
+            b"",
+        );
         assert_eq!(lh.status, 200);
 
         let body = json!({ "mode": "auto" }).to_string();
         let r = handle(
             ctx,
+            t,
             PORT,
             "POST",
             "/api/mode",
@@ -827,6 +933,7 @@ mod tests {
         let put = json!({ "text": "x" }).to_string();
         let r = handle(
             ctx,
+            t,
             PORT,
             "PUT",
             "/api/file?path=a.md",
@@ -1051,6 +1158,173 @@ mod tests {
     }
 
     #[test]
+    fn crew_add_stores_the_worker_and_refuses_bad_input() {
+        let e = env();
+        let ctx = &e.ctx;
+        let added = ok(
+            ctx,
+            "POST",
+            "/api/crew/add",
+            json!({ "name": "Ivy Lee", "cli": "codex", "model": "gpt-5", "effort": " ", "areas": ["src/x/**"] }),
+        );
+        assert_eq!(added, json!({ "ok": true }));
+        ok(ctx, "POST", "/api/crew/add", json!({ "name": "Jo", "cli": "claude" }));
+        let crew = core::load_crew(ctx).unwrap();
+        assert_eq!(
+            crew.workers[0],
+            Worker {
+                id: "ivy-lee".into(),
+                name: "Ivy Lee".into(),
+                areas: vec!["src/x/**".into()],
+                cli: "codex".into(),
+                model: Some("gpt-5".into()),
+                effort: None,
+            }
+        );
+        let r = ok(ctx, "GET", "/api/report", Value::Null);
+        assert_eq!(r["workers"][0]["model"], "gpt-5");
+        assert_eq!(r["workers"][1]["model"], Value::Null);
+        assert_eq!(r["workers"][1]["areas"], json!([]));
+
+        let dup = call(
+            ctx,
+            "POST",
+            "/api/crew/add",
+            json!({ "name": "ivy lee", "cli": "claude" }),
+        );
+        assert!(refused(&dup, 409).contains("already exists"));
+        let vim = call(ctx, "POST", "/api/crew/add", json!({ "name": "Kay", "cli": "vim" }));
+        assert!(refused(&vim, 409).contains("--cli"));
+        refused(&call(ctx, "POST", "/api/crew/add", json!({ "name": "Kay" })), 400);
+        refused(&call(ctx, "POST", "/api/crew/add", json!({ "cli": "claude" })), 400);
+        assert_eq!(core::load_crew(ctx).unwrap().workers.len(), 2);
+    }
+
+    /// Worker Eve with task R5 running in a worktree folder.
+    fn eve(e: &crate::core::testing::Env) {
+        add_worker(&e.ctx, "Eve");
+        let wt = e.ctx.worktrees_dir().join("eve-r5");
+        fs::create_dir_all(&wt).unwrap();
+        core::update_tasks(&e.ctx, |t| {
+            t.tasks.push(Task {
+                id: "R5".into(),
+                title: "x".into(),
+                worker: "eve".into(),
+                branch: "feat/r5-x".into(),
+                worktree: wt.to_string_lossy().into_owned(),
+                brief: "crew/briefs/r5-x.md".into(),
+                state: TaskState::Running,
+                sha: None,
+                created: crate::ctx::now(),
+                updated: crate::ctx::now(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn eve_in_tmux(ctx: &Ctx) {
+        let s = Sessions {
+            sessions: vec![SessionRecord {
+                worker: "eve".into(),
+                tmux_target: Some("crewhall:eve".into()),
+                cli: "claude".into(),
+                worktree: "/tmp/wt".into(),
+                task: Some("R5".into()),
+                session_id: None,
+                transcript: None,
+                started: crate::ctx::now(),
+            }],
+        };
+        store::write_json(&ctx.run_dir().join("sessions.json"), &s).unwrap();
+    }
+
+    #[test]
+    fn launch_starts_a_session_and_refuses_bad_input() {
+        let e = env();
+        let ctx = &e.ctx;
+        eve(&e);
+        let f = fake(&e, &[READY]);
+        let t = &f.tools(true);
+        refused(&call_with(ctx, t, "POST", "/api/launch", json!({})), 400);
+        let nobody = call_with(ctx, t, "POST", "/api/launch", json!({ "worker": "nobody" }));
+        assert!(refused(&nobody, 409).contains("no worker nobody"));
+        let r9 = call_with(ctx, t, "POST", "/api/launch", json!({ "worker": "eve", "task": "R9" }));
+        assert!(refused(&r9, 409).contains("no task R9"));
+        assert!(f.calls().is_empty(), "refused before any tmux call");
+
+        let r = ok_with(ctx, t, "POST", "/api/launch", json!({ "worker": "eve", "task": "r5" }));
+        assert_eq!(r, json!({ "ok": true }));
+        assert!(f.calls().iter().any(|c| c[0] == "new-session"));
+        assert_eq!(f.keys().last().map(String::as_str), Some("Enter"));
+        let report = ok(ctx, "GET", "/api/report", Value::Null);
+        assert_eq!(report["workers"][0]["session"], "crewhall:eve");
+
+        let again = call_with(ctx, t, "POST", "/api/launch", json!({ "worker": "eve" }));
+        assert!(refused(&again, 409).contains("already has a session"));
+    }
+
+    #[test]
+    fn permission_is_answered_only_on_a_dialog() {
+        let e = env();
+        let ctx = &e.ctx;
+        eve(&e);
+        eve_in_tmux(ctx);
+        let f = fake(&e, &[DIALOG, READY]);
+        let t = &f.tools(true);
+        refused(
+            &call_with(ctx, t, "POST", "/api/permission", json!({ "worker": "eve" })),
+            400,
+        );
+        let yes = json!({ "worker": "eve", "allow": "yes" });
+        refused(&call_with(ctx, t, "POST", "/api/permission", yes), 400);
+        assert!(f.calls().is_empty());
+
+        let r = ok_with(
+            ctx,
+            t,
+            "POST",
+            "/api/permission",
+            json!({ "worker": "Eve", "allow": true }),
+        );
+        assert_eq!(r, json!({ "ok": true }));
+        assert_eq!(f.keys(), vec!["1"]);
+
+        // The screen now shows the input line: nothing to answer, no key sent.
+        let deny = call_with(
+            ctx,
+            t,
+            "POST",
+            "/api/permission",
+            json!({ "worker": "eve", "allow": false }),
+        );
+        assert!(refused(&deny, 409).contains("no permission dialog"));
+        assert_eq!(f.keys(), vec!["1"]);
+    }
+
+    #[test]
+    fn stop_closes_the_window_and_refuses_without_a_session() {
+        let e = env();
+        let ctx = &e.ctx;
+        eve(&e);
+        eve_in_tmux(ctx);
+        let f = fake(&e, &[]);
+        f.touch("alive", "claude\n");
+        let t = &f.tools(true);
+        refused(&call_with(ctx, t, "POST", "/api/stop", json!({})), 400);
+
+        let r = ok_with(ctx, t, "POST", "/api/stop", json!({ "worker": "eve" }));
+        assert_eq!(r, json!({ "ok": true }));
+        let kills: Vec<_> = f.calls().into_iter().filter(|c| c[0] == "kill-window").collect();
+        assert_eq!(kills, vec![vec!["kill-window", "-t", "=crewhall:=eve"]]);
+        let report = ok(ctx, "GET", "/api/report", Value::Null);
+        assert_eq!(report["workers"][0]["session"], Value::Null);
+
+        let again = call_with(ctx, t, "POST", "/api/stop", json!({ "worker": "eve" }));
+        assert!(refused(&again, 409).contains("no session"));
+    }
+
+    #[test]
     fn a_red_gate_is_a_result_and_no_gate_is_an_error() {
         let e = env();
         let ctx = &e.ctx;
@@ -1088,22 +1362,17 @@ mod tests {
     #[test]
     fn serve_answers_on_a_socket() {
         use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpStream;
         let e = env();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Bound here and handed over, so no other test can take the port between choosing and binding it.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
         let ctx = e.ctx.clone();
-        std::thread::spawn(move || serve(&ctx, &NotepadArgs { port }));
-        let mut stream = None;
-        for _ in 0..100 {
-            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-                stream = Some(s);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let mut s = stream.expect("serve never listened");
+        std::thread::spawn(move || serve_on(&ctx, &server, port));
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         // HTTP/1.0 keeps the body unchunked whatever the page's size, so it compares byte for byte.
-        write!(s, "GET / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
+        let request = format!("GET / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        s.write_all(request.as_bytes()).unwrap();
         let mut got = String::new();
         s.read_to_string(&mut got).unwrap();
         assert!(got.starts_with("HTTP/1.0 200"), "{got}");

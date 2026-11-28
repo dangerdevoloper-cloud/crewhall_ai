@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::core;
 use crate::ctx::Ctx;
-use crate::model::{Frozen, GateResult, MessageKind, RunState, Settings, TaskState};
+use crate::model::{Frozen, GateResult, MessageKind, RunState, Sessions, Settings, TaskState, Usage, WorkerUsage};
 use crate::store;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -19,6 +19,15 @@ pub struct WorkerView {
     pub since: Option<String>,
     pub tasks: Vec<TaskView>,
     pub unread: usize,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub areas: Vec<String>,
+    /// How full the context is, from today's usage file; none without a known window.
+    pub context_pct: Option<u8>,
+    /// The tmux target, or "background"; none when no session is recorded.
+    pub session: Option<String>,
+    /// When the oldest running or sent-back task was created.
+    pub task_started: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -146,12 +155,29 @@ pub fn load_frozen(ctx: &Ctx) -> Result<Option<Frozen>> {
     store::read_json(&ctx.run_dir().join("frozen.json"))
 }
 
+/// `context_tokens` as a share of the window, capped at 100; none for an unknown (zero) window.
+fn context_pct(u: &WorkerUsage) -> Option<u8> {
+    (u.context_window > 0).then(|| (u.context_tokens * 100 / u.context_window).min(100) as u8)
+}
+
 pub fn build(ctx: &Ctx) -> Result<Report> {
     let settings = load_settings(ctx)?;
     let crew = core::load_crew(ctx)?;
-    let tasks: Vec<TaskView> = core::load_tasks(ctx)?
-        .tasks
-        .into_iter()
+    let today = chrono::Local::now().format("%Y-%m-%d");
+    let usage: Usage = store::read_json(&ctx.run_dir().join("usage").join(format!("{today}.json")))?;
+    // Read without the sessions lock: writes are atomic, and the report stays free of side effects.
+    let sessions: Sessions = store::read_json(&ctx.run_dir().join("sessions.json"))?;
+    let all_tasks = core::load_tasks(ctx)?.tasks;
+    let task_started = |worker: &str| {
+        all_tasks
+            .iter()
+            .filter(|t| t.worker == worker && matches!(t.state, TaskState::Running | TaskState::SentBack))
+            .map(|t| t.created.clone())
+            .min()
+    };
+    let tasks: Vec<TaskView> = all_tasks
+        .iter()
+        .cloned()
         .map(|t| TaskView {
             id: t.id,
             title: t.title,
@@ -190,6 +216,16 @@ pub fn build(ctx: &Ctx) -> Result<Report> {
                 .cloned()
                 .collect(),
             unread: core::messages_for(ctx, &w.id, true)?.len(),
+            model: w.model.clone(),
+            effort: w.effort.clone(),
+            areas: w.areas.clone(),
+            context_pct: usage.workers.get(&w.id).and_then(context_pct),
+            session: sessions
+                .sessions
+                .iter()
+                .find(|r| r.worker == w.id)
+                .map(|r| r.tmux_target.clone().unwrap_or_else(|| "background".into())),
+            task_started: task_started(&w.id),
         });
     }
 
@@ -286,6 +322,109 @@ mod tests {
         assert_eq!(set_mode(&e.ctx, "auto").unwrap(), crate::model::Mode::Auto);
         assert_eq!(load_settings(&e.ctx).unwrap().mode, crate::model::Mode::Auto);
         assert!(set_mode(&e.ctx, "maybe").is_err());
+    }
+
+    fn task(id: &str, worker: &str, state: TaskState, created: &str) -> crate::model::Task {
+        crate::model::Task {
+            id: id.into(),
+            title: "x".into(),
+            worker: worker.into(),
+            branch: format!("feat/{}-x", id.to_lowercase()),
+            worktree: "/tmp/x".into(),
+            brief: "crew/briefs/x.md".into(),
+            state,
+            sha: None,
+            created: created.into(),
+            updated: created.into(),
+        }
+    }
+
+    fn session(worker: &str, target: Option<&str>, id: Option<&str>) -> crate::model::SessionRecord {
+        crate::model::SessionRecord {
+            worker: worker.into(),
+            tmux_target: target.map(String::from),
+            cli: "claude".into(),
+            worktree: "/tmp/x".into(),
+            task: None,
+            session_id: id.map(String::from),
+            transcript: None,
+            started: "2026-11-29T08:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn workers_show_model_context_session_and_task_start() {
+        let e = env();
+        for name in ["Ava", "Ben", "Cy", "Dee"] {
+            add_worker(&e.ctx, name);
+        }
+        let mut crew = core::load_crew(&e.ctx).unwrap();
+        crew.workers[0].model = Some("opus".into());
+        crew.workers[0].effort = Some("high".into());
+        crew.workers[0].areas = vec!["src/web.rs".into()];
+        core::save_crew(&e.ctx, &crew).unwrap();
+
+        let usage = |tokens: u64, window: u64| WorkerUsage {
+            context_tokens: tokens,
+            context_window: window,
+            ..Default::default()
+        };
+        let mut u = Usage::default();
+        u.workers.insert("ava".into(), usage(150_000, 200_000));
+        u.workers.insert("ben".into(), usage(10, 0));
+        u.workers.insert("cy".into(), usage(900_000, 200_000));
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        store::write_json(&e.ctx.run_dir().join(format!("usage/{today}.json")), &u).unwrap();
+        // An older day's file is not today's context.
+        let mut old = Usage::default();
+        old.workers.insert("dee".into(), usage(1, 2));
+        store::write_json(&e.ctx.run_dir().join("usage/2000-01-01.json"), &old).unwrap();
+
+        let s = Sessions {
+            sessions: vec![
+                session("ava", Some("crewhall:ava"), None),
+                session("ben", None, Some("abc12345")),
+            ],
+        };
+        store::write_json(&e.ctx.run_dir().join("sessions.json"), &s).unwrap();
+
+        core::update_tasks(&e.ctx, |t| {
+            t.tasks
+                .push(task("R1", "ava", TaskState::HandedOver, "2026-11-29T07:00:00Z"));
+            t.tasks
+                .push(task("R2", "ava", TaskState::Running, "2026-11-29T10:00:00Z"));
+            t.tasks
+                .push(task("R3", "ava", TaskState::SentBack, "2026-11-29T09:00:00Z"));
+            t.tasks
+                .push(task("R4", "ben", TaskState::Accepted, "2026-11-29T06:00:00Z"));
+            Ok(())
+        })
+        .unwrap();
+
+        let r = build(&e.ctx).unwrap();
+        let [ava, ben, cy, dee] = &r.workers[..] else {
+            panic!("{:?}", r.workers)
+        };
+        assert_eq!(ava.model.as_deref(), Some("opus"));
+        assert_eq!(ava.effort.as_deref(), Some("high"));
+        assert_eq!(ava.areas, vec!["src/web.rs".to_string()]);
+        assert_eq!(ava.context_pct, Some(75));
+        assert_eq!(ava.session.as_deref(), Some("crewhall:ava"));
+        assert_eq!(ava.task_started.as_deref(), Some("2026-11-29T09:00:00Z"));
+
+        assert_eq!((ben.model.as_deref(), ben.effort.as_deref()), (None, None));
+        assert_eq!(ben.context_pct, None, "a zero window gives no percentage");
+        assert_eq!(ben.session.as_deref(), Some("background"));
+        assert_eq!(ben.task_started, None, "an accepted task is not open");
+
+        assert_eq!(cy.context_pct, Some(100), "an overfull context is capped at 100");
+        assert_eq!(cy.session, None);
+        assert_eq!(dee.context_pct, None);
+
+        let json = serde_json::to_value(dee).unwrap();
+        for key in ["model", "effort", "areas", "context_pct", "session", "task_started"] {
+            assert!(json.get(key).is_some(), "{key} is always in the report: {json}");
+        }
     }
 
     #[test]
