@@ -56,10 +56,11 @@ code graph, `osv-scanner` or `gitleaks`, and installs one only after you say yes
 | Review | `crewhall accept R12` or `crewhall send-back R12 --reason …` |
 | Gate on the merged result, then merge | `crewhall gate`, then `crewhall merge` |
 
-The gate merges the accepted branches onto main in a scratch worktree and runs every step in `crew/gate.toml`. Each
-step's result comes from its exit code; Crewhall never reads the output to decide. `merge` refuses in three cases:
-the gate was red, main has moved since the gate ran, or a branch has a new commit since the gate ran. It never
-force-pushes.
+The gate merges the accepted tasks onto main in a scratch worktree, each at the exact commit its worker handed over
+and you reviewed (later commits on the branch are not taken), and runs every step in `crew/gate.toml`. Each step's
+result comes from its exit code; Crewhall never reads the output to decide. `merge` refuses when the gate was red,
+when main has moved since, or when a task was sent back or handed over again since. It never force-pushes, and it
+releases the merged task's file claims.
 
 ## Who decides
 

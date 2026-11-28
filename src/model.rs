@@ -220,7 +220,7 @@ pub struct GateResult {
     pub finished: String,
     /// main's sha the branches were merged onto.
     pub base: String,
-    /// Branch tips as tested; merge refuses if any moved.
+    /// The handed-over sha of each task, as tested; merge refuses if a task was sent back or handed over again.
     pub tips: Vec<BranchTip>,
     /// The sha of the merged result in the scratch worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
