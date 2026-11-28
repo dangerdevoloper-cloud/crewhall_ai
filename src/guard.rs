@@ -38,14 +38,9 @@ pub fn run(cmd: &GuardCmd) -> Result<()> {
     Ok(())
 }
 
-/// Judge a shell command line. Every simple command in it is judged by its program and arguments, including
-/// the ones inside `$(…)`, backticks, `sh -c`, `eval`, `find -exec` and wrappers like `sudo` or `xargs`.
-pub fn classify_command(cmd: &str) -> Option<OwnerOnly> {
-    classify_command_in(cmd, Path::new("."))
-}
-
-/// `classify_command` for a command run in `cwd`: an operand of `git checkout` that names an existing file there
-/// is a path, so the checkout discards changes.
+/// Judge a shell command line run in `cwd`. Every simple command in it is judged by its program and arguments,
+/// including the ones inside `$(…)`, backticks, `sh -c`, `eval`, `find -exec` and wrappers like `sudo` or `xargs`.
+/// An operand of `git checkout` that names an existing file in `cwd` is a path, so the checkout discards changes.
 pub fn classify_command_in(cmd: &str, cwd: &Path) -> Option<OwnerOnly> {
     classify_at(cmd, cwd, 0)
 }
@@ -373,15 +368,16 @@ fn bypasses_lock(word: &str) -> bool {
 }
 
 /// A command that wipes a database, wherever its program sits among the words (`npx prisma`, `bundle exec rake`,
-/// `python manage.py`).
+/// `python manage.py`, `python -m django`), with or without a package version (`npx prisma@5`).
 fn data_reset(words: &[String]) -> bool {
     words.iter().enumerate().any(|(k, w)| {
         let rest = &words[k + 1..];
         let has = |name: &str| rest.iter().any(|a| a == name);
-        match program(w).as_str() {
+        let p = program(w);
+        match p.split('@').next().unwrap_or(&p) {
             "prisma" => (has("migrate") && has("reset")) || has("--force-reset"),
             "rails" | "rake" => rest.iter().any(|a| a.starts_with("db:drop") || a == "db:reset"),
-            "django-admin" | "manage.py" => has("flush"),
+            "django-admin" | "manage.py" | "django" => has("flush"),
             _ => false,
         }
     })
@@ -1046,6 +1042,11 @@ mod tests {
     use super::OwnerOnly::*;
     use super::*;
 
+    /// Judged in a directory that does not exist, so no operand is an existing path.
+    fn classify_command(cmd: &str) -> Option<OwnerOnly> {
+        classify_command_in(cmd, Path::new("/nonexistent-crewhall-cwd"))
+    }
+
     fn check(kind: OwnerOnly, cmds: &[&str]) {
         for c in cmds {
             assert_eq!(classify_command(c), Some(kind), "{c:?} should be {kind:?}");
@@ -1677,6 +1678,8 @@ mod tests {
                 "django-admin flush --noinput",
                 "python manage.py flush",
                 "./manage.py flush --no-input",
+                "python -m django flush",
+                "npx prisma@latest migrate reset",
             ],
         );
         for c in [

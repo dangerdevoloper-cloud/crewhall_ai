@@ -1054,6 +1054,11 @@ mod tests {
                 "bash <<EOF\necho K=s3cr3t >> .env.local\nEOF",
                 "echo .env.local · touching logins or credentials",
             ),
+            // Nothing on the line can be named by program and path: the item says less, not the command.
+            (
+                "echo s3cr3t $(( .env ))",
+                "a shell command · touching logins or credentials",
+            ),
             // A line that is owner-only for another reason still never carries the secret.
             (
                 "rm old && echo TOKEN=s3cr3t > .env",
