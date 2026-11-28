@@ -51,7 +51,7 @@ code graph, `osv-scanner` or `gitleaks`, and installs one only after you say yes
 |---|---|
 | A professional brief from however you phrased it | `crewhall brief new R12 settings-page`, then `crewhall brief lint …` must say `ready` |
 | Give it to a worker in its own window | `crewhall assign R12 --worker Ava --brief crew/briefs/r12-settings-page.md` then `crewhall launch Ava` |
-| Watch | `crewhall status`, `crewhall peek Ava`, `crewhall grid`, or the console |
+| Watch | `crewhall status`, `crewhall peek Ava`, `crewhall grid`, or the console; arm `/loop 30m /crewhall:tick` |
 | The worker hands over with six parts | `crewhall handover R12 --from Ava --sha … --what … --ran … --not-run … --found … --shared … --screens …` |
 | Review | `crewhall accept R12` or `crewhall send-back R12 --reason …` |
 | Gate on the merged result, then merge | `crewhall gate`, then `crewhall merge` |
@@ -80,7 +80,7 @@ Workers also cannot push main. A git pre-push hook refuses any push to main that
 ## Memory and tokens
 
 - **Per project:** `crew/` holds `now.md` (one page: goal, open tasks, what waits for you, next), `decisions.md`,
-  `lessons.md`, `briefs/`, `inbox/` and `tasks.json`.
+  `topics.md` (the map of the project), `lessons.md`, `briefs/`, `inbox/` and `tasks.json`.
 - **Universal:** `~/.config/crewhall/` holds your preferences and the lessons that apply in every project.
 - **At start and after compaction:** a hook gives the conductor `now.md` and its unread count. Off-topic talk is
   never written to `crew/`.

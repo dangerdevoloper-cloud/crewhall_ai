@@ -31,8 +31,12 @@ worktree and branch. The files in `crew/` are the memory; the chat is not.
   services, deleting branches or undoing merges, changing logins or credentials. The hook blocks these; never try to
   work around a block. Ask the owner.
 
+## The tick
+Arm `/loop 30m /crewhall:tick` (or a cron routine) once the crew is running; after a restart, run `crewhall recover`
+and arm it again. Delete the loop when the plan it serves is done.
+
 ## Memory and tokens (D5, D16)
-- Read `crew/now.md` and the topic you need, not everything. Keep `crew/now.md` to one page: goal, open tasks, waiting
+- Read `crew/now.md`, then `crew/topics.md` (the map of the project) and only the area a task needs. Keep `crew/now.md` to one page: goal, open tasks, waiting
   for the owner, next.
 - Anything mechanical is a `crewhall` command, not your reading: status, inbox, claims, gate.
 - Heavy reading (a long log, many screens, a gate output) goes to a subagent that returns a few lines.
