@@ -1109,14 +1109,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut s = stream.expect("serve never listened");
-        write!(
-            s,
-            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
+        // HTTP/1.0 keeps the body unchunked whatever the page's size, so it compares byte for byte.
+        write!(s, "GET / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
         let mut got = String::new();
         s.read_to_string(&mut got).unwrap();
-        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+        assert!(got.starts_with("HTTP/1.0 200"), "{got}");
         assert!(got.to_lowercase().contains("content-type: text/html"), "{got}");
         assert!(got.ends_with(INDEX_HTML), "{got}");
     }
