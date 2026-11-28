@@ -55,6 +55,135 @@ pub enum Cmd {
     Status,
     /// Write crew/tracker.md from the task records.
     Tracker,
+
+    // ---- second wave ----
+    /// Open a worker's session in its own tmux window, in its task's worktree.
+    Launch(LaunchArgs),
+    /// End a worker's session (its window closes; the worktree and branch stay).
+    Stop { worker: String },
+    /// Type a message into a worker's session, after waiting for its input line.
+    Say { worker: String, text: String },
+    /// Print the last lines of a worker's screen.
+    Peek {
+        worker: String,
+        #[arg(long, default_value_t = 40)]
+        lines: usize,
+    },
+    /// Show every worker window side by side in one tmux window.
+    Grid,
+    /// Run another CLI (codex, gemini, aider) as a worker and report its state (D11).
+    Run {
+        worker: String,
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
+    },
+    /// The MCP server (stdio) the plugin registers: notes, crew, tasks, inbox, claims, gate results.
+    Mcp,
+    /// What needs attention now, from the files only; the conductor's timed check.
+    Tick(JsonFlag),
+    /// What merged, what is open, what waits for the owner.
+    Summary(JsonFlag),
+    /// After a crash or reboot: check every worker and task and say what to resume (D14.8).
+    Recover,
+    /// Append a row to crew/decisions.md.
+    Decide(DecideArgs),
+    /// Mark a decision confirmed.
+    Confirm { id: String },
+    /// Add a lesson to crew/lessons.md, or the universal one with --universal (D14.5).
+    Lesson {
+        text: String,
+        #[arg(long)]
+        universal: bool,
+    },
+    /// Rewrite the generated part of crew/now.md (open tasks, waiting for the owner).
+    Now,
+    /// Run the gate steps on main itself; a red main freezes merges (D14.1).
+    MainCheck,
+    /// Lift the merge freeze once main is green again.
+    Unfreeze,
+    /// Show or set who decides: ask (the owner) or auto (the conductor) (D2).
+    Mode { value: Option<String> },
+    /// Show today's token use against the budget (D14.3).
+    Budget,
+    /// Run a command under the heavy-job lock, refusing when the disk is too full.
+    Heavy {
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Check the tools the project needs and offer to install the missing ones (D13).
+    Doctor(DoctorArgs),
+    /// Which specialist is due, or mark one done (D8).
+    #[command(subcommand)]
+    Specialists(SpecialistsCmd),
+    /// Entry point for the git pre-push hook: refuses a push to main unless it comes from `crewhall merge`.
+    PrePush {
+        remote: Option<String>,
+        url: Option<String>,
+    },
+    /// Send a notification to the owner (inbox, and Telegram when configured) (D14.2).
+    Notify { text: String },
+    /// The Telegram bot (D15).
+    #[command(subcommand)]
+    Telegram(TelegramCmd),
+    /// Serve the notepad and console on localhost.
+    Notepad(NotepadArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct LaunchArgs {
+    pub worker: String,
+    /// The task whose worktree to open; default: the worker's open task.
+    #[arg(long)]
+    pub task: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct JsonFlag {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DecideArgs {
+    pub text: String,
+    #[arg(long, default_value = "owner")]
+    pub by: String,
+    /// proposed or confirmed
+    #[arg(long, default_value = "proposed")]
+    pub status: String,
+    #[arg(long, default_value = "")]
+    pub links: String,
+}
+
+#[derive(Args, Debug)]
+pub struct DoctorArgs {
+    /// Install this tool after showing the command (asks unless --yes).
+    #[arg(long)]
+    pub install: Option<String>,
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpecialistsCmd {
+    /// List the specialists that are due by the schedule.
+    Due,
+    /// Record that a specialist ran now.
+    Done { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TelegramCmd {
+    /// Run the bot (long polling) until stopped.
+    Run,
+    /// Send one test message to the owner's chat.
+    Test,
+}
+
+#[derive(Args, Debug)]
+pub struct NotepadArgs {
+    #[arg(long, default_value_t = 7420)]
+    pub port: u16,
 }
 
 #[derive(Args, Debug)]
