@@ -45,7 +45,7 @@ pub fn new_brief(ctx: &Ctx, task: &str, slug: &str) -> Result<PathBuf> {
     if task.is_empty() || !task.chars().all(|c| c.is_ascii_alphanumeric()) {
         bail!("the task id must be letters and digits, e.g. R12: {task:?}");
     }
-    if id_from_name(slug) != slug {
+    if slug.is_empty() || id_from_name(slug) != slug {
         bail!("the slug must be lower-case letters, digits and '-': {slug:?}");
     }
     let lower = task.to_lowercase();
@@ -200,5 +200,6 @@ mod tests {
         let e = env();
         assert!(new_brief(&e.ctx, "R8", "../x").is_err());
         assert!(new_brief(&e.ctx, "R 8", "x").is_err());
+        assert!(new_brief(&e.ctx, "R8", "").is_err());
     }
 }
