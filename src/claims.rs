@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::cli::ClaimArgs;
 use crate::ctx::{Ctx, now};
-use crate::model::{Claim, Claims};
+use crate::model::{Claim, Claims, TaskState};
 use crate::{core, git, store};
 
 /// The conductor's worker id: it needs no claim and may release anyone's.
@@ -73,9 +73,13 @@ pub fn holder(ctx: &Ctx, path: &str) -> Result<Option<Claim>> {
 }
 
 /// Claim `path` for `worker` if it is free (or refresh the worker's own claim); `Err(holder)` when another
-/// worker holds it.
+/// worker holds it. Without `task`, an untagged claim records the one task the worker is working on, if any.
 pub fn ensure(ctx: &Ctx, path: &str, worker: &str, task: Option<&str>) -> Result<Result<(), Claim>> {
     let path = key(ctx, path)?;
+    let open = match task {
+        Some(_) => None,
+        None => working_on(ctx, worker)?,
+    };
     update(ctx, |c| {
         if let Some(held) = c.claims.iter_mut().find(|x| x.path == path) {
             if held.worker != worker {
@@ -84,16 +88,44 @@ pub fn ensure(ctx: &Ctx, path: &str, worker: &str, task: Option<&str>) -> Result
             held.since = now();
             if task.is_some() {
                 held.task = task.map(String::from);
+            } else if held.task.is_none() {
+                held.task = open;
             }
             return Ok(Ok(()));
         }
         c.claims.push(Claim {
             path,
             worker: worker.to_string(),
-            task: task.map(String::from),
+            task: task.map(String::from).or(open),
             since: now(),
         });
         Ok(Ok(()))
+    })
+}
+
+/// When a task closes: release every claim recorded for `task_id`, and `worker`'s claims that record no task.
+/// Returns how many were released.
+pub fn release_task(ctx: &Ctx, task_id: &str, worker: &str) -> Result<usize> {
+    update(ctx, |c| {
+        let before = c.claims.len();
+        c.claims.retain(|x| match &x.task {
+            Some(t) => !t.eq_ignore_ascii_case(task_id),
+            None => x.worker != worker,
+        });
+        Ok(before - c.claims.len())
+    })
+}
+
+/// The id of the one running or sent-back task `worker` has; None for none or several.
+fn working_on(ctx: &Ctx, worker: &str) -> Result<Option<String>> {
+    let tasks = core::load_tasks(ctx)?;
+    let mut open = tasks
+        .tasks
+        .into_iter()
+        .filter(|t| t.worker == worker && matches!(t.state, TaskState::Running | TaskState::SentBack));
+    Ok(match (open.next(), open.next()) {
+        (Some(t), None) => Some(t.id),
+        _ => None,
     })
 }
 
@@ -191,6 +223,7 @@ mod tests {
     use super::*;
     use crate::core::testing::{add_worker, env};
     use crate::git;
+    use crate::model::{Task, TaskState};
 
     fn args(path: &str, worker: &str) -> ClaimArgs {
         ClaimArgs {
@@ -269,6 +302,52 @@ mod tests {
         assert_eq!(held.worker, "ava");
         let in_root = root.join("src").join("..").join("src/x.rs");
         assert!(holder(&e.ctx, in_root.to_str().unwrap()).unwrap().is_some());
+    }
+
+    // R15 item 4: a claim made without a task records the worker's one open task.
+    #[test]
+    fn a_claim_records_the_task_its_worker_is_working_on() {
+        let e = env();
+        core::update_tasks(&e.ctx, |t| {
+            for (id, worker, state) in [
+                ("R1", "ava", TaskState::Running),
+                ("R2", "ava", TaskState::Merged),
+                ("R3", "ben", TaskState::Running),
+                ("R4", "ben", TaskState::SentBack),
+            ] {
+                t.tasks.push(Task {
+                    id: id.into(),
+                    title: id.into(),
+                    worker: worker.into(),
+                    branch: format!("feat/{id}"),
+                    worktree: "/nowhere".into(),
+                    brief: "crew/briefs/x.md".into(),
+                    state,
+                    sha: None,
+                    created: now(),
+                    updated: now(),
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        ensure(&e.ctx, "src/a.rs", "ava", None).unwrap().unwrap();
+        assert_eq!(holder(&e.ctx, "src/a.rs").unwrap().unwrap().task.as_deref(), Some("R1"));
+        ensure(&e.ctx, "src/b.rs", "ben", None).unwrap().unwrap();
+        assert_eq!(
+            holder(&e.ctx, "src/b.rs").unwrap().unwrap().task,
+            None,
+            "two open tasks: no guess"
+        );
+        ensure(&e.ctx, "src/c.rs", "ben", Some("R4")).unwrap().unwrap();
+        assert_eq!(holder(&e.ctx, "src/c.rs").unwrap().unwrap().task.as_deref(), Some("R4"));
+        ensure(&e.ctx, "src/d.rs", "ava", Some("R7")).unwrap().unwrap();
+        ensure(&e.ctx, "src/d.rs", "ava", None).unwrap().unwrap();
+        assert_eq!(
+            holder(&e.ctx, "src/d.rs").unwrap().unwrap().task.as_deref(),
+            Some("R7"),
+            "an explicit tag is never replaced by a guess"
+        );
     }
 
     #[test]
