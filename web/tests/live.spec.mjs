@@ -10,6 +10,8 @@ test('every tab renders from the API without a script error', async ({ page, req
   const report = await (await request.get('/api/report')).json();
   await expect(page.locator('#tab-workers')).toHaveText(String(report.workers.length));
   await expect(page.getByRole('region', { name: 'Workers' }).locator('.wcard')).toHaveCount(report.workers.length);
+  const cpct = report.conductor_context_pct;
+  await expect(page.locator('#csline .meter .val')).toHaveText(cpct == null ? '—' : `${cpct}%`);
   await expect(page.getByRole('region', { name: 'Gate' })).toContainText(report.last_gate ? (report.last_gate.green ? 'green' : 'red') : 'not run');
   for (const tab of TABS) {
     await page.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: new RegExp(tab) }).click();
@@ -42,6 +44,22 @@ test('the report carries the R14 worker fields, and a worker spawned from the pa
   const w = report.workers.find((x) => x.name === name);
   for (const k of ['model', 'effort', 'areas', 'context_pct', 'session', 'task_started']) expect(w, `WorkerView.${k}`).toHaveProperty(k);
   expect(w.session).toBeNull();
+  expect(report).toHaveProperty('conductor_context_pct');
+  for (const t of report.tasks) expect(t, `TaskView ${t.id}.brief`).toHaveProperty('brief');
+
+  // The routes that need a live Claude session refuse this worker with 409 and say why.
+  await spawn.getByRole('button', { name: `Launch ${name}` }).click();
+  await expect(page.locator('.toast')).toContainText('no open task');
+  const write = (path, data) => request.post(path, { headers: { 'X-Crewhall': '1' }, data });
+  for (const [path, data] of [['/api/stop', { worker: w.id }], ['/api/permission', { worker: w.id, allow: true }], ['/api/permission', { worker: w.id, allow: false }]]) {
+    const r = await write(path, data);
+    expect(r.status(), `${path} ${JSON.stringify(data)}`).toBe(409);
+    expect((await r.json()).error).toMatch(new RegExp(name));
+  }
+  const vim = await write('/api/crew/add', { name: `${name}x`, cli: 'vim' });
+  expect(vim.status()).toBe(409);
+  expect((await vim.json()).error).toContain('--cli');
+  expect((await write('/api/crew/add', { cli: 'claude' })).status()).toBe(400);
 });
 
 test('the mode switch round-trips through the server', async ({ page, request }) => {
