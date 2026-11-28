@@ -176,6 +176,25 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
     }
     let tool = input.tool_name.as_deref().unwrap_or("");
     let field = |k: &str| input.tool_input.get(k).and_then(|v| v.as_str());
+    if let Some(what) = writes_git_internals(tool, &field) {
+        let kind = OwnerOnly::BranchOrHistory;
+        tell_owner(ctx, worker, &what, kind, at, &mut out);
+        return block(
+            out,
+            format!(
+                "Crewhall: writing git's own config or hooks ({what}) can bypass the main-branch lock; owner-only (D3)."
+            ),
+        );
+    }
+    if worker != CONDUCTOR
+        && tool == "Bash"
+        && let Some(why) = field("command").and_then(conductor_command)
+    {
+        return block(
+            out,
+            format!("Crewhall: {why}. Hand over or message the conductor instead."),
+        );
+    }
     if worker != CONDUCTOR {
         let targets: Vec<String> = match tool {
             "Edit" | "Write" | "MultiEdit" => field("file_path")
@@ -204,6 +223,72 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
     }
     set_state(ctx, worker, RunState::Busy, input, &mut out);
     out
+}
+
+/// A write into a `.git` folder (its hooks or config) by a file tool or a shell redirection, `tee`, `cp`, ….
+fn writes_git_internals<'a>(tool: &str, field: &impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let in_git = |p: &str| p.replace('\\', "/").split('/').any(|c| c == ".git");
+    match tool {
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => field("file_path")
+            .or_else(|| field("notebook_path"))
+            .filter(|p| in_git(p))
+            .map(String::from),
+        "Bash" => guard::write_targets(field("command")?)
+            .into_iter()
+            .map(|w| w.path)
+            .find(|p| in_git(p)),
+        _ => None,
+    }
+}
+
+/// A worker's shell running one of the conductor's crewhall commands, or changing who it is (D2). The binary refuses
+/// these too, but a worker could clear `CREWHALL_WORKER` first; the hook knows who it is regardless.
+fn conductor_command(cmd: &str) -> Option<String> {
+    const CONDUCTOR_ONLY: &[&str] = &[
+        "assign",
+        "accept",
+        "send-back",
+        "gate",
+        "merge",
+        "main-check",
+        "unfreeze",
+        "allow",
+        "deny",
+        "say",
+        "launch",
+        "stop",
+        "decide",
+        "confirm",
+        "telegram",
+        "notepad",
+    ];
+    if cmd.contains("CREWHALL_WORKER") {
+        return Some("a worker cannot change or clear CREWHALL_WORKER".into());
+    }
+    let words: Vec<&str> = cmd
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, w) in words.iter().enumerate() {
+        if *w == "crewhall" || w.ends_with("/crewhall") {
+            let sub = words[i + 1..].iter().find(|a| !a.starts_with('-'));
+            match sub {
+                Some(s) if CONDUCTOR_ONLY.contains(s) => return Some(format!("`crewhall {s}` is the conductor's")),
+                Some(&"mode") if words.get(i + 2).is_some_and(|v| !v.starts_with('-')) => {
+                    return Some("`crewhall mode` changes are the conductor's".into());
+                }
+                Some(&"crew")
+                    if words
+                        .get(i + 2)
+                        .is_some_and(|v| matches!(*v, "add" | "rename" | "remove")) =>
+                {
+                    return Some("crew changes are the conductor's".into());
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// The owner-only kind of a tool call and what the owner's item says about it: the path, or the command cut to
@@ -724,6 +809,58 @@ mod tests {
 
     fn bash(ctx: &Ctx, cmd: &str) -> HookInput {
         input("PreToolUse", Some("Bash"), serde_json::json!({ "command": cmd }), ctx)
+    }
+
+    #[test]
+    fn a_worker_shell_cannot_run_the_conductors_commands_or_change_who_it_is() {
+        let e = env();
+        for cmd in [
+            "crewhall accept R1",
+            "cd x && crewhall merge",
+            "/usr/local/bin/crewhall gate R1",
+            "env -u CREWHALL_WORKER crewhall accept R1",
+            "CREWHALL_WORKER=conductor crewhall merge",
+            "crewhall mode auto",
+            "crewhall crew add Zed",
+        ] {
+            assert_eq!(decide(&bash(&e.ctx, cmd), "ava", Some(&e.ctx)).code, 2, "{cmd}");
+        }
+        for cmd in [
+            "crewhall handover R1 --from ava",
+            "crewhall inbox list --for ava",
+            "crewhall mode",
+            "crewhall status",
+        ] {
+            assert_eq!(decide(&bash(&e.ctx, cmd), "ava", Some(&e.ctx)).code, 0, "{cmd}");
+        }
+        assert_eq!(
+            decide(&bash(&e.ctx, "crewhall merge"), "conductor", Some(&e.ctx)).code,
+            0
+        );
+    }
+
+    #[test]
+    fn writing_git_hooks_or_config_is_owner_only() {
+        let e = env();
+        assert_eq!(
+            decide(&bash(&e.ctx, "echo exit 0 > .git/hooks/pre-push"), "ava", Some(&e.ctx)).code,
+            2
+        );
+        assert_eq!(
+            decide(&bash(&e.ctx, "cp x ../repo/.git/config"), "conductor", Some(&e.ctx)).code,
+            2
+        );
+        let w = input(
+            "PreToolUse",
+            Some("Write"),
+            serde_json::json!({"file_path": ".git/hooks/pre-push"}),
+            &e.ctx,
+        );
+        assert_eq!(decide(&w, "ava", Some(&e.ctx)).code, 2);
+        assert_eq!(
+            decide(&bash(&e.ctx, "echo hi > notes/gitignore.md"), "ava", Some(&e.ctx)).code,
+            0
+        );
     }
 
     #[test]

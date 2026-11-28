@@ -157,7 +157,9 @@ static DESTRUCTIVE_SQL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(drop|truncate|delete\s+from|source)\b|(^|[\s'"])\.read\b"#).expect("valid regex")
 });
 static REDIS_FLUSH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bflush(all|db)\b").expect("valid regex"));
-static MONGO_DROP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bdropdatabase\b").expect("valid regex"));
+static MONGO_DROP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bdropdatabase\b|\.drop\s*\(|\bdeletemany\s*\(|\bremove\s*\(\s*\{\s*\}\s*\)").expect("valid regex")
+});
 
 fn classify_at(cmd: &str, cwd: &Path, depth: usize) -> Option<OwnerOnly> {
     if depth > MAX_DEPTH {
@@ -376,7 +378,15 @@ fn data_reset(words: &[String]) -> bool {
         let p = program(w);
         match p.split('@').next().unwrap_or(&p) {
             "prisma" => (has("migrate") && has("reset")) || has("--force-reset"),
-            "rails" | "rake" => rest.iter().any(|a| a.starts_with("db:drop") || a == "db:reset"),
+            "rails" | "rake" => rest.iter().any(|a| {
+                a.starts_with("db:drop")
+                    || a.starts_with("db:purge")
+                    || a.starts_with("db:truncate")
+                    || matches!(
+                        a.as_str(),
+                        "db:reset" | "db:migrate:reset" | "db:schema:load" | "db:setup"
+                    )
+            }),
             "django-admin" | "manage.py" | "django" => has("flush"),
             _ => false,
         }
@@ -505,7 +515,9 @@ fn classify_git(args: &[String], cwd: &Path) -> Option<OwnerOnly> {
         "branch" | "tag" if has(&["--delete"]) || rest.iter().any(|a| short_has(a, &['d', 'D'])) => {
             Some(BranchOrHistory)
         }
-        "branch" if has(&["--force"]) || rest.iter().any(|a| short_has(a, &['f'])) => Some(BranchOrHistory),
+        // -M and -C move or copy a branch over an existing one; -f on a tag moves it.
+        "branch" if has(&["--force"]) || rest.iter().any(|a| short_has(a, &['f', 'M', 'C'])) => Some(BranchOrHistory),
+        "tag" if has(&["--force"]) || rest.iter().any(|a| short_has(a, &['f'])) => Some(BranchOrHistory),
         "push" if rest.iter().any(force_or_delete) || has(&["--no-verify"]) => Some(BranchOrHistory),
         "config" if rest.iter().any(hooks_path) => Some(BranchOrHistory),
         "reset" if has(&["--hard", "--merge"]) => Some(BranchOrHistory),
@@ -1654,6 +1666,30 @@ mod tests {
         ] {
             assert_eq!(classify_path(p), None, "{p:?}");
         }
+    }
+
+    #[test]
+    fn more_branch_moves_and_data_resets() {
+        for c in [
+            "git branch -M old main",
+            "git branch -C a main",
+            "git tag -f v1",
+            "git tag --force v1 HEAD~3",
+        ] {
+            assert_eq!(classify_command(c), Some(BranchOrHistory), "{c}");
+        }
+        for c in [
+            "rails db:purge",
+            "bin/rails db:migrate:reset",
+            "rake db:truncate_all",
+            "mongosh app --eval 'db.users.drop()'",
+            "mongosh --eval 'db.users.deleteMany({})'",
+        ] {
+            assert_eq!(classify_command(c), Some(Delete), "{c}");
+        }
+        assert_eq!(classify_command("git tag v1"), None);
+        assert_eq!(classify_command("git branch -m new-name"), None);
+        assert_eq!(classify_command("rails db:migrate"), None);
     }
 
     #[test]
