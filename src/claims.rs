@@ -73,14 +73,13 @@ pub fn holder(ctx: &Ctx, path: &str) -> Result<Option<Claim>> {
 }
 
 /// Claim `path` for `worker` if it is free (or refresh the worker's own claim); `Err(holder)` when another
-/// worker holds it. Without `task`, the claim records the one task the worker is working on, if there is one.
+/// worker holds it. Without `task`, an untagged claim records the one task the worker is working on, if any.
 pub fn ensure(ctx: &Ctx, path: &str, worker: &str, task: Option<&str>) -> Result<Result<(), Claim>> {
     let path = key(ctx, path)?;
     let open = match task {
         Some(_) => None,
         None => working_on(ctx, worker)?,
     };
-    let task = task.or(open.as_deref());
     update(ctx, |c| {
         if let Some(held) = c.claims.iter_mut().find(|x| x.path == path) {
             if held.worker != worker {
@@ -89,13 +88,15 @@ pub fn ensure(ctx: &Ctx, path: &str, worker: &str, task: Option<&str>) -> Result
             held.since = now();
             if task.is_some() {
                 held.task = task.map(String::from);
+            } else if held.task.is_none() {
+                held.task = open;
             }
             return Ok(Ok(()));
         }
         c.claims.push(Claim {
             path,
             worker: worker.to_string(),
-            task: task.map(String::from),
+            task: task.map(String::from).or(open),
             since: now(),
         });
         Ok(Ok(()))
@@ -340,6 +341,13 @@ mod tests {
         );
         ensure(&e.ctx, "src/c.rs", "ben", Some("R4")).unwrap().unwrap();
         assert_eq!(holder(&e.ctx, "src/c.rs").unwrap().unwrap().task.as_deref(), Some("R4"));
+        ensure(&e.ctx, "src/d.rs", "ava", Some("R7")).unwrap().unwrap();
+        ensure(&e.ctx, "src/d.rs", "ava", None).unwrap().unwrap();
+        assert_eq!(
+            holder(&e.ctx, "src/d.rs").unwrap().unwrap().task.as_deref(),
+            Some("R7"),
+            "an explicit tag is never replaced by a guess"
+        );
     }
 
     #[test]
