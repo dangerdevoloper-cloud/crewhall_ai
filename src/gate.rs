@@ -124,7 +124,6 @@ fn run_gate(ctx: &Ctx, ids: &[String]) -> Result<GateResult> {
         let outcome = merge_and_test(ctx, &id, &scratch, &tips, &config.steps);
         let removed = git::worktree_remove(root, &scratch);
         let (merged, steps, error) = outcome?;
-        removed?;
         let green = error.is_none() && steps.iter().all(|s| s.passed);
         let r = GateResult {
             id,
@@ -139,6 +138,7 @@ fn run_gate(ctx: &Ctx, ids: &[String]) -> Result<GateResult> {
         };
         store::write_json(&ctx.gates_dir().join(format!("{}.json", r.id)), &r)?;
         store::write_json(&ctx.gates_dir().join("latest.json"), &r)?;
+        removed?;
         Ok(r)
     })?;
     held.context("another gate is running")
@@ -181,8 +181,13 @@ type Outcome = (Option<String>, Vec<StepResult>, Option<String>);
 /// Merge every branch into the scratch worktree, then run the steps. A conflict runs no step.
 fn merge_and_test(ctx: &Ctx, id: &str, scratch: &Path, tips: &[BranchTip], steps: &[GateStep]) -> Result<Outcome> {
     for t in tips {
-        if !git::ok(scratch, &["merge", "--no-ff", "--no-edit", &t.sha]) {
+        // The tested sha, not the branch name, so a commit landing mid-gate is never merged untested.
+        let msg = format!("Merge {} ({})", t.branch, t.task);
+        if let Err(e) = git::run(scratch, &["merge", "--no-ff", "--no-edit", "-m", &msg, &t.sha]) {
             let files = git::run(scratch, &["diff", "--name-only", "--diff-filter=U"])?;
+            if files.is_empty() {
+                return Err(e);
+            }
             git::run(scratch, &["merge", "--abort"])?;
             let files = files.lines().collect::<Vec<_>>().join(", ");
             let why = format!("merge conflict on {} ({}) in: {files}", t.branch, t.task);
@@ -371,6 +376,8 @@ run = "true"
         merge(&e.ctx).unwrap();
         assert_eq!(git::sha(&e.ctx.root, "main").unwrap(), merged);
         assert!(e.ctx.root.join("a.txt").exists() && e.ctx.root.join("b.txt").exists());
+        let subject = git::run(&e.ctx.root, &["log", "-1", "--format=%s", "main"]).unwrap();
+        assert_eq!(subject, "Merge feat/r2 (R2)");
         let tasks = load_tasks(&e.ctx).unwrap();
         for t in &tasks.tasks {
             assert_eq!(t.state, TaskState::Merged);
