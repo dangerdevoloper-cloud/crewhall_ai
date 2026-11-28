@@ -1,34 +1,1279 @@
 //! Worker sessions in tmux windows (D20): launch, stop, say, peek, grid, and `run` for other CLIs (D11). Owner: Eve.
+//!
+//! A worker's session runs in its own tmux window when tmux is there, otherwise as a native background session
+//! (`claude --bg`, D21). Every tmux and claude call goes through [`command`], with the program paths read from
+//! `CREWHALL_TMUX` / `CREWHALL_CLAUDE` only at the entry points. Text is typed into a window only once its screen
+//! shows Claude Code's input line with no dialog over it (phase 0 section 6).
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use crate::cli::LaunchArgs;
-use crate::ctx::Ctx;
+use crate::core;
+use crate::ctx::{Ctx, now};
+use crate::model::{RunState, SessionRecord, Sessions, Task, TaskState, Worker};
+use crate::report;
+use crate::store;
 
-pub fn launch(_ctx: &Ctx, _a: &LaunchArgs) -> Result<()> {
-    bail!("not built yet: launch")
+/// The hook events a worker session reports through `crewhall hook <Event>`.
+const HOOK_EVENTS: [&str; 7] = [
+    "PreToolUse",
+    "PermissionRequest",
+    "UserPromptSubmit",
+    "Stop",
+    "SessionStart",
+    "SessionEnd",
+    "PreCompact",
+];
+/// Events that match on a tool name.
+const TOOL_EVENTS: [&str; 2] = ["PreToolUse", "PermissionRequest"];
+const SHELLS: [&str; 10] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "ash", "csh", "tcsh"];
+const WORKER_SKILL: &str = include_str!("../plugin/skills/worker/SKILL.md");
+
+/// The programs and waits every tmux and claude call uses. Read from the environment only at the entry points.
+struct Tools {
+    tmux: Option<PathBuf>,
+    claude: PathBuf,
+    /// This crewhall binary, for the hook commands.
+    exe: PathBuf,
+    /// How long to wait for a session's input line.
+    ready: Duration,
+    /// Pause between screen checks and after each key.
+    poll: Duration,
 }
-pub fn stop(_ctx: &Ctx, _worker: &str) -> Result<()> {
-    bail!("not built yet: stop")
+
+impl Tools {
+    fn from_env() -> Result<Tools> {
+        let tmux = match std::env::var_os("CREWHALL_TMUX") {
+            Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+            _ => on_path("tmux"),
+        };
+        let claude = match std::env::var_os("CREWHALL_CLAUDE") {
+            Some(p) if !p.is_empty() => PathBuf::from(p),
+            _ => PathBuf::from("claude"),
+        };
+        Ok(Tools {
+            tmux,
+            claude,
+            exe: std::env::current_exe().context("finding the crewhall binary")?,
+            ready: Duration::from_secs(60),
+            poll: Duration::from_millis(500),
+        })
+    }
+
+    fn tmux_program(&self) -> Result<&Path> {
+        self.tmux
+            .as_deref()
+            .context("tmux is not on PATH (or set CREWHALL_TMUX)")
+    }
+
+    /// Run tmux and return its stdout; fails with tmux's stderr.
+    fn tmux<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<String> {
+        output(command(self.tmux_program()?, args))
+    }
+
+    fn tmux_ok<S: AsRef<OsStr>>(&self, args: &[S]) -> bool {
+        self.tmux(args).is_ok()
+    }
+
+    fn claude<S: AsRef<OsStr>>(&self, args: &[S], dir: Option<&Path>, worker: Option<&str>) -> Result<String> {
+        let mut c = command(&self.claude, args);
+        if let Some(d) = dir {
+            c.current_dir(d);
+        }
+        if let Some(w) = worker {
+            c.env("CREWHALL_WORKER", w);
+        }
+        output(c)
+    }
+
+    fn keys(&self, target: &str, key: &str) -> Result<()> {
+        self.tmux(&["send-keys", "-t", target, key])?;
+        sleep(self.poll);
+        Ok(())
+    }
+
+    /// The visible screen of the pane at `target`.
+    fn screen(&self, target: &str) -> Result<String> {
+        self.tmux(&["capture-pane", "-p", "-t", target])
+    }
+
+    /// True when the exact target names a live window.
+    fn alive(&self, target: &str) -> bool {
+        self.tmux_ok(&["display-message", "-p", "-t", target, "#{window_id}"])
+    }
 }
-pub fn say(_ctx: &Ctx, _worker: &str, _text: &str) -> Result<()> {
-    bail!("not built yet: say")
+
+/// The one place a tmux or claude `Command` is built.
+fn command<S: AsRef<OsStr>>(program: &Path, args: &[S]) -> Command {
+    let mut c = Command::new(program);
+    c.args(args);
+    c
 }
-pub fn peek(_ctx: &Ctx, _worker: &str, _lines: usize) -> Result<()> {
-    bail!("not built yet: peek")
+
+fn output(mut c: Command) -> Result<String> {
+    let out = c
+        .output()
+        .with_context(|| format!("running {}", c.get_program().to_string_lossy()))?;
+    if !out.status.success() {
+        bail!(
+            "{} {} failed: {}",
+            c.get_program().to_string_lossy(),
+            c.get_args().next().unwrap_or_default().to_string_lossy(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
-/// The last `lines` lines of a worker's screen (tmux) or log (background session). Used by the web console.
-pub fn capture(_ctx: &Ctx, _worker: &str, _lines: usize) -> Result<String> {
-    bail!("not built yet: capture")
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
+
+/// `session:window` as an exact tmux target, so a name never matches by prefix or pattern.
+fn exact(target: &str) -> String {
+    match target.split_once(':') {
+        Some((s, w)) => format!("={s}:={w}"),
+        None => format!("={target}"),
+    }
+}
+
+// ---------- session records ----------
+
+fn sessions_lock(ctx: &Ctx) -> PathBuf {
+    ctx.locks_dir().join("sessions.lock")
+}
+
+fn sessions(ctx: &Ctx) -> Result<Sessions> {
+    store::with_lock(&sessions_lock(ctx), || {
+        store::read_json(&ctx.run_dir().join("sessions.json"))
+    })
+}
+
+fn update_sessions<R>(ctx: &Ctx, f: impl FnOnce(&mut Sessions) -> Result<R>) -> Result<R> {
+    store::with_lock(&sessions_lock(ctx), || {
+        let path = ctx.run_dir().join("sessions.json");
+        let mut s: Sessions = store::read_json(&path)?;
+        let out = f(&mut s)?;
+        store::write_json(&path, &s)?;
+        Ok(out)
+    })
+}
+
+fn find_session(ctx: &Ctx, worker: &str) -> Result<Option<SessionRecord>> {
+    Ok(sessions(ctx)?.sessions.into_iter().find(|r| r.worker == worker))
+}
+
+fn session_of(ctx: &Ctx, w: &Worker) -> Result<SessionRecord> {
+    find_session(ctx, &w.id)?
+        .with_context(|| format!("{} has no session: start one with `crewhall launch {}`", w.name, w.id))
+}
+
+fn worker(ctx: &Ctx, who: &str) -> Result<Worker> {
+    let crew = core::load_crew(ctx)?;
+    core::find_worker(&crew, who)
+        .cloned()
+        .with_context(|| format!("no worker {who} in {}", ctx.crew_file().display()))
+}
+
+/// `--task`, or the worker's one running or sent-back task.
+fn open_task(ctx: &Ctx, w: &Worker, task: Option<&str>) -> Result<Task> {
+    let mut tasks = core::load_tasks(ctx)?;
+    if let Some(id) = task {
+        let t = core::find_task(&mut tasks, id)?;
+        if t.worker != w.id {
+            bail!("{} belongs to {}, not {}", t.id, t.worker, w.id);
+        }
+        return Ok(t.clone());
+    }
+    let mut open: Vec<Task> = tasks
+        .tasks
+        .into_iter()
+        .filter(|t| t.worker == w.id && matches!(t.state, TaskState::Running | TaskState::SentBack))
+        .collect();
+    match open.len() {
+        1 => Ok(open.remove(0)),
+        0 => bail!("{} has no open task: assign one first", w.name),
+        _ => {
+            let ids: Vec<_> = open.iter().map(|t| t.id.as_str()).collect();
+            bail!("{} has several open tasks ({}): pass --task", w.name, ids.join(", "))
+        }
+    }
+}
+
+// ---------- launch ----------
+
+pub fn launch(ctx: &Ctx, a: &LaunchArgs) -> Result<()> {
+    launch_with(ctx, &Tools::from_env()?, a)
+}
+
+fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
+    let w = worker(ctx, &a.worker)?;
+    if w.cli != "claude" {
+        bail!(
+            "{} runs {}: start it with `crewhall run {} -- <command>`",
+            w.name,
+            w.cli,
+            w.id
+        );
+    }
+    let task = open_task(ctx, &w, a.task.as_deref())?;
+    if let Some(r) = find_session(ctx, &w.id)? {
+        let at = r.tmux_target.or(r.session_id).unwrap_or_default();
+        bail!(
+            "{} already has a session ({at}): `crewhall stop {}` first",
+            w.name,
+            w.id
+        );
+    }
+    let session = report::load_settings(ctx)?.tmux_session;
+    let target = format!("{session}:{}", w.id);
+    if t.tmux.is_some() && t.tmux_ok(&["has-session", "-t", &format!("={session}")]) {
+        let names = t.tmux(&["list-windows", "-t", &format!("={session}"), "-F", "#{window_name}"])?;
+        if names.lines().any(|n| n == w.id) {
+            bail!(
+                "tmux window {target} already exists: close it before launching {}",
+                w.name
+            );
+        }
+    }
+
+    let settings = write_settings(ctx, t, &w)?;
+    let mut args = vec![
+        "--name".to_string(),
+        w.name.clone(),
+        "--permission-mode".into(),
+        "default".into(),
+        "--settings".into(),
+        settings.to_string_lossy().into_owned(),
+        "--append-system-prompt".into(),
+        system_prompt(&w, &task),
+    ];
+    if let Some(m) = &w.model {
+        args.extend(["--model".into(), m.clone()]);
+    }
+    if let Some(e) = &w.effort {
+        args.extend(["--effort".into(), e.clone()]);
+    }
+    let first = format!(
+        "Read `crew/protocol.md` and your brief `{}`, then do the task.",
+        task.brief
+    );
+
+    let in_tmux = match t.tmux {
+        None => Err(anyhow::anyhow!("tmux is not on PATH")),
+        Some(_) => start_in_tmux(t, &session, &target, &w, &task, &args, &first),
+    };
+    let (tmux_target, session_id) = match in_tmux {
+        Ok(()) => {
+            println!("{} · {} · tmux window {target}", w.name, task.id);
+            (Some(target), None)
+        }
+        Err(why) => {
+            let id = start_background(t, &w, &task, &args, &first)?;
+            println!("{} · {} · background session {id} ({why:#})", w.name, task.id);
+            (None, Some(id))
+        }
+    };
+    update_sessions(ctx, |s| {
+        s.sessions.retain(|r| r.worker != w.id);
+        s.sessions.push(SessionRecord {
+            worker: w.id.clone(),
+            tmux_target,
+            cli: w.cli.clone(),
+            worktree: task.worktree.clone(),
+            task: Some(task.id.clone()),
+            session_id,
+            transcript: None,
+            started: now(),
+        });
+        Ok(())
+    })
+}
+
+/// Open the worker's window running claude directly (no shell to type into), wait for its input line and type
+/// the first message. On any failure the window is closed by its exact target so no second session is left behind.
+fn start_in_tmux(
+    t: &Tools,
+    session: &str,
+    target: &str,
+    w: &Worker,
+    task: &Task,
+    claude_args: &[String],
+    first: &str,
+) -> Result<()> {
+    let mut args: Vec<String> = if t.tmux_ok(&["has-session", "-t", &format!("={session}")]) {
+        vec!["new-window".into(), "-d".into(), "-t".into(), format!("={session}:")]
+    } else {
+        ["new-session", "-d", "-s", session, "-x", "200", "-y", "50"]
+            .map(String::from)
+            .to_vec()
+    };
+    args.extend([
+        "-n".into(),
+        w.id.clone(),
+        "-c".into(),
+        task.worktree.clone(),
+        "-e".into(),
+        format!("CREWHALL_WORKER={}", w.id),
+        t.claude.to_string_lossy().into_owned(),
+    ]);
+    args.extend(claude_args.iter().cloned());
+    t.tmux(&args)?;
+    let typed = type_when_ready(t, target, first, true);
+    if typed.is_err() && t.alive(&exact(target)) {
+        t.tmux(&["kill-window", "-t", &exact(target)])?;
+    }
+    typed
+}
+
+/// The fallback (D21): a native background session in the task's worktree. No `-w`: the task already has its
+/// worktree and branch, and `-w` would create another.
+fn start_background(t: &Tools, w: &Worker, task: &Task, claude_args: &[String], first: &str) -> Result<String> {
+    let mut args = vec!["--bg".to_string()];
+    args.extend(claude_args.iter().cloned());
+    args.push(first.to_string());
+    let out = t.claude(&args, Some(Path::new(&task.worktree)), Some(&w.id))?;
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("backgrounded · "))
+        .and_then(|rest| rest.split(" · ").next())
+        .map(|id| id.trim().to_string())
+        .with_context(|| format!("claude --bg printed no session id: {}", out.trim()))
+}
+
+/// `.run/settings/<worker>.json`: the hooks that report this worker's state, and its id for every child process.
+fn write_settings(ctx: &Ctx, t: &Tools, w: &Worker) -> Result<PathBuf> {
+    let exe = sh_quote(&t.exe.to_string_lossy());
+    let mut hooks = serde_json::Map::new();
+    for ev in HOOK_EVENTS {
+        let mut entry = json!({"hooks": [{"type": "command", "command": format!("{exe} hook {ev}")}]});
+        if TOOL_EVENTS.contains(&ev) {
+            entry["matcher"] = json!("*");
+        }
+        hooks.insert(ev.to_string(), json!([entry]));
+    }
+    let path = ctx.run_dir().join("settings").join(format!("{}.json", w.id));
+    store::write_json(&path, &json!({"env": {"CREWHALL_WORKER": w.id}, "hooks": hooks}))?;
+    Ok(path)
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The worker skill without its frontmatter, and who this session is.
+fn system_prompt(w: &Worker, task: &Task) -> String {
+    let body = WORKER_SKILL
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(_, body)| body)
+        .unwrap_or(WORKER_SKILL);
+    format!(
+        "{}\n\nYou are {} (worker id {}), on task {} with the brief {}.\n",
+        body.trim(),
+        w.name,
+        w.id,
+        task.id,
+        task.brief
+    )
+}
+
+// ---------- the screen ----------
+
+#[derive(Debug, PartialEq)]
+enum Screen {
+    /// Nothing to act on yet (still drawing, or not Claude Code's screen).
+    Starting,
+    /// The input line sits between its two rules and no dialog covers it.
+    Ready,
+    /// The folder trust dialog; `on_yes` when the cursor is on the option that trusts the folder.
+    Trust { on_yes: bool },
+    /// Any other menu or popup.
+    Dialog,
+}
+
+/// The text after a `❯` that starts a line: a menu cursor, a past prompt or the input line.
+fn cursor(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix('❯').map(str::trim)
+}
+
+fn classify(screen: &str) -> Screen {
+    let lines: Vec<&str> = screen.lines().collect();
+    if screen.contains("Yes, I trust this folder") || screen.contains("Quick safety check") {
+        let on_yes = lines.iter().filter_map(|l| cursor(l)).any(|c| c.contains("trust"));
+        return Screen::Trust { on_yes };
+    }
+    let numbered = |c: &str| {
+        c.split_once('.')
+            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|d| d.is_ascii_digit()))
+    };
+    if screen.contains("Enter to confirm")
+        || screen.contains("Esc to cancel")
+        || lines.iter().filter_map(|l| cursor(l)).any(numbered)
+    {
+        return Screen::Dialog;
+    }
+    let rule = |l: &str| l.trim_start().starts_with("──");
+    let input = (1..lines.len())
+        .any(|i| cursor(lines[i]).is_some() && rule(lines[i - 1]) && lines[i + 1..].iter().any(|l| rule(l)));
+    if input { Screen::Ready } else { Screen::Starting }
+}
+
+/// Wait for the input line, clear it (End, Ctrl+U: a greyed suggestion is not typed text), check again, then type
+/// `text` literally and press Enter. With `answer`, the trust dialog is answered "trust" and other popups are
+/// closed with Escape; without it (a running session) a dialog is left for a person.
+fn type_when_ready(t: &Tools, target: &str, text: &str, answer: bool) -> Result<()> {
+    let ex = exact(target);
+    let deadline = Instant::now() + t.ready;
+    loop {
+        if Instant::now() >= deadline {
+            bail!(
+                "{target} showed no free input line within {} s (a dialog may be open: `crewhall peek`)",
+                t.ready.as_secs()
+            );
+        }
+        let screen = t.screen(&ex).with_context(|| format!("window {target} closed"))?;
+        match classify(&screen) {
+            Screen::Trust { on_yes } if answer => t.keys(&ex, if on_yes { "Enter" } else { "Down" })?,
+            Screen::Dialog if answer => t.keys(&ex, "Escape")?,
+            Screen::Ready => {
+                t.keys(&ex, "End")?;
+                t.keys(&ex, "C-u")?;
+                if classify(&t.screen(&ex)?) == Screen::Ready {
+                    t.tmux(&["send-keys", "-t", &ex, "-l", "--", text])?;
+                    sleep(t.poll);
+                    return t.keys(&ex, "Enter");
+                }
+            }
+            _ => sleep(t.poll),
+        }
+    }
+}
+
+fn is_shell(command: &str) -> bool {
+    let c = command.trim().trim_start_matches('-');
+    let base = c.rsplit('/').next().unwrap_or(c);
+    SHELLS.contains(&base)
+}
+
+// ---------- say, peek, stop, grid ----------
+
+pub fn stop(ctx: &Ctx, worker: &str) -> Result<()> {
+    stop_with(ctx, &Tools::from_env()?, worker)
+}
+
+fn stop_with(ctx: &Ctx, t: &Tools, who: &str) -> Result<()> {
+    let w = worker(ctx, who)?;
+    let r = session_of(ctx, &w)?;
+    match (&r.tmux_target, &r.session_id) {
+        (Some(target), _) => {
+            t.tmux_program()?;
+            if t.alive(&exact(target)) {
+                t.tmux(&["kill-window", "-t", &exact(target)])?;
+                println!("{}: closed {target}; worktree and branch kept", w.name);
+            } else {
+                println!("{}: {target} was already closed", w.name);
+            }
+        }
+        (None, Some(id)) => {
+            t.claude(&["stop", id.as_str()], None, None)?;
+            println!("{}: stopped background session {id}; worktree and branch kept", w.name);
+        }
+        (None, None) => println!("{}: the record named no session", w.name),
+    }
+    update_sessions(ctx, |s| {
+        s.sessions.retain(|x| x.worker != w.id);
+        Ok(())
+    })
+}
+
+pub fn say(ctx: &Ctx, worker: &str, text: &str) -> Result<()> {
+    send(ctx, worker, text)?;
+    println!("sent to {worker}");
+    Ok(())
+}
+
 /// Type `text` into a worker's session once its input line is ready. Used by `say` and the web console.
-pub fn send(_ctx: &Ctx, _worker: &str, _text: &str) -> Result<()> {
-    bail!("not built yet: send")
+pub fn send(ctx: &Ctx, worker: &str, text: &str) -> Result<()> {
+    send_with(ctx, &Tools::from_env()?, worker, text)
 }
-pub fn grid(_ctx: &Ctx) -> Result<()> {
-    bail!("not built yet: grid")
+
+fn send_with(ctx: &Ctx, t: &Tools, who: &str, text: &str) -> Result<()> {
+    let w = worker(ctx, who)?;
+    let r = session_of(ctx, &w)?;
+    let Some(target) = r.tmux_target else {
+        let id = r.session_id.unwrap_or_default();
+        bail!(
+            "not sent: {} runs as background session {id}, and Claude Code has no command to message one; \
+             open it with `claude attach {id}`",
+            w.name
+        );
+    };
+    let cmd = t
+        .tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &exact(&target),
+            "#{pane_current_command}",
+        ])
+        .with_context(|| format!("not sent: window {target} is gone"))?;
+    if is_shell(&cmd) {
+        bail!(
+            "not sent: {target} runs a bare shell ({}), not a session; `crewhall stop {}` and launch again",
+            cmd.trim(),
+            w.id
+        );
+    }
+    type_when_ready(t, &target, text, false).map_err(|e| e.context("not sent"))
 }
+
+pub fn peek(ctx: &Ctx, worker: &str, lines: usize) -> Result<()> {
+    println!("{}", capture(ctx, worker, lines)?);
+    Ok(())
+}
+
+/// The last `lines` lines of a worker's screen (tmux) or log (background session). Used by the web console.
+pub fn capture(ctx: &Ctx, worker: &str, lines: usize) -> Result<String> {
+    capture_with(ctx, &Tools::from_env()?, worker, lines)
+}
+
+fn capture_with(ctx: &Ctx, t: &Tools, who: &str, lines: usize) -> Result<String> {
+    let w = worker(ctx, who)?;
+    let r = session_of(ctx, &w)?;
+    let text = match (&r.tmux_target, &r.session_id) {
+        (Some(target), _) => t.tmux(&["capture-pane", "-p", "-t", &exact(target), "-S", &format!("-{lines}")])?,
+        (None, Some(id)) => strip_ansi(&t.claude(&["logs", id.as_str()], None, None)?),
+        (None, None) => bail!("{}: the record names no session", w.name),
+    };
+    let all: Vec<&str> = text.trim_end().lines().collect();
+    Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+}
+
+/// `claude logs` is the raw terminal stream: drop escape sequences and carriage returns.
+fn strip_ansi(s: &str) -> String {
+    let re = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+        .expect("valid pattern");
+    re.replace_all(s, "").replace('\r', "")
+}
+
+pub fn grid(ctx: &Ctx) -> Result<()> {
+    grid_with(ctx, &Tools::from_env()?)
+}
+
+/// A `grid` window with one tiled pane per worker window. Each pane attaches a view session grouped with the
+/// worker's session, showing that window, so the worker windows themselves are never moved or closed.
+fn grid_with(ctx: &Ctx, t: &Tools) -> Result<()> {
+    let tmux = t.tmux_program()?.to_string_lossy().into_owned();
+    let session = report::load_settings(ctx)?.tmux_session;
+    let targets: Vec<String> = sessions(ctx)?
+        .sessions
+        .into_iter()
+        .filter_map(|r| r.tmux_target)
+        .filter(|target| t.alive(&exact(target)))
+        .collect();
+    if targets.is_empty() {
+        bail!("no worker windows to show: launch a worker first");
+    }
+    let grid = exact(&format!("{session}:grid"));
+    if t.alive(&grid) {
+        t.tmux(&["kill-window", "-t", &grid])?;
+    }
+    for (i, target) in targets.iter().enumerate() {
+        let (s, win) = target.split_once(':').context("a tmux target is session:window")?;
+        let view = format!("{s}-view-{win}");
+        if !t.tmux_ok(&["has-session", "-t", &format!("={view}")]) {
+            t.tmux(&["new-session", "-d", "-s", &view, "-t", &format!("={s}")])?;
+            t.tmux(&["set-option", "-t", &format!("={view}"), "status", "off"])?;
+        }
+        t.tmux(&["select-window", "-t", &exact(&format!("{view}:{win}"))])?;
+        let attach = ["env", "-u", "TMUX", tmux.as_str(), "attach", "-t", &format!("={view}")];
+        if i == 0 {
+            let head = ["new-window", "-d", "-t", &format!("={session}:"), "-n", "grid"];
+            t.tmux(&[&head[..], &attach[..]].concat())?;
+        } else {
+            t.tmux(&[&["split-window", "-t", grid.as_str()][..], &attach[..]].concat())?;
+            t.tmux(&["select-layout", "-t", &grid, "tiled"])?;
+        }
+    }
+    println!("grid ready: tmux attach -t {session}, window grid");
+    Ok(())
+}
+
+// ---------- run another CLI ----------
+
 /// Returns the wrapped command's exit code.
-pub fn run(_ctx: &Ctx, _worker: &str, _command: &[String]) -> Result<i32> {
-    bail!("not built yet: run")
+pub fn run(ctx: &Ctx, who: &str, command: &[String]) -> Result<i32> {
+    let w = worker(ctx, who)?;
+    let task = open_task(ctx, &w, None)?;
+    let (program, args) = command.split_first().context("no command to run")?;
+    let log_path = ctx.run_dir().join("logs").join(format!("{}.log", w.id));
+    fs::create_dir_all(log_path.parent().expect("logs dir"))?;
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("opening {}", log_path.display()))?;
+
+    let (mut reader, writer) = std::io::pipe()?;
+    let mut c = Command::new(program);
+    c.args(args)
+        .current_dir(&task.worktree)
+        .env("CREWHALL_WORKER", &w.id)
+        .stdout(writer.try_clone()?)
+        .stderr(writer);
+    core::write_state(ctx, &w.id, RunState::Busy, "run", None)?;
+    let spawned = c.spawn();
+    // The parent's copies of the pipe's write end must close, or the read below never ends.
+    drop(c);
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            core::write_state(ctx, &w.id, RunState::Stopped, "run", None)?;
+            return Err(e).with_context(|| format!("starting {program}"));
+        }
+    };
+    let mut buf = [0u8; 8192];
+    let mut out = std::io::stdout();
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        out.flush()?;
+        log.write_all(&buf[..n])?;
+    }
+    let code = child.wait()?.code().unwrap_or(1);
+    let state = if code == 0 { RunState::Idle } else { RunState::Stopped };
+    core::write_state(ctx, &w.id, state, "run", None)?;
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::testing::{Env, add_worker, env};
+    use crate::core::{self, load_crew, save_crew, update_tasks};
+    use crate::ctx::now;
+    use crate::model::{RunState, SessionRecord, Task, TaskState};
+    use std::fs;
+    use std::path::Path;
+
+    // Screens as Claude Code 2.1.332 drew them in phase 0 run 12 (rules shortened).
+    const TRUST_NO: &str = "────────────────────────────────────────
+ Accessing workspace:
+ /tmp/x
+ Quick safety check: Is this a project you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here.
+ ❯ No, exit
+   Yes, I trust this folder
+ Enter to confirm · Esc to cancel
+";
+    const TRUST_YES: &str = "────────────────────────────────────────
+ Quick safety check: Is this a project you created or one you trust?
+   No, exit
+ ❯ Yes, I trust this folder
+ Enter to confirm · Esc to cancel
+";
+    const POPUP: &str = "✻ Crunched for 1s · done 3:41 AM
+────────────────────────────────────────
+  Teach auto mode about your environment?
+  ❯ 1. Yes
+    2. Not now
+    3. Don't show again
+  Enter to confirm · Esc to cancel
+──────────────────────────────── p0tmux ─
+❯
+────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+";
+    const SUGGESTION: &str = " ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+
+──────────────────────────────── p0tmux ─
+❯ Try \"refactor <filepath>\"
+────────────────────────────────────────
+  ? for shortcuts
+";
+    const HISTORY: &str = "❯ Reply with exactly the word TMUXOK and nothing else.
+● TMUXOK
+──────────────────────────────── p0tmux ─
+❯
+────────────────────────────────────────
+";
+    const PERMISSION: &str = " Bash command
+ Do you want to proceed?
+ ❯ 1. Yes
+   4. No
+ Esc to cancel · Tab to amend
+";
+    const STARTING: &str = " ▐▛███▛█   Claude Code v2.1.332\n";
+    const SHELL_PROMPT: &str = "~/projects/x ❯ \n";
+
+    struct Fake {
+        dir: PathBuf,
+        tmux: PathBuf,
+        claude: PathBuf,
+    }
+
+    /// Fake tmux: logs each call (NUL-separated args) to calls/NNNN; `has-session` succeeds when `session` exists;
+    /// `list-windows` prints `windows`; `display-message` prints `alive` or fails without it; `capture-pane` prints
+    /// screens/1, screens/2, ... (the last one repeats) or fails when `dead` exists. Fake claude logs its cwd, args
+    /// and CREWHALL_WORKER, and prints what `--bg` and `logs` print.
+    fn fake(e: &Env, screens: &[&str]) -> Fake {
+        let dir = e.ctx.root.parent().unwrap().join("fake");
+        fs::create_dir_all(dir.join("calls")).unwrap();
+        fs::create_dir_all(dir.join("screens")).unwrap();
+        for (i, s) in screens.iter().enumerate() {
+            fs::write(dir.join("screens").join((i + 1).to_string()), s).unwrap();
+        }
+        let d = dir.display();
+        let tmux = dir.join("tmux");
+        script(
+            &tmux,
+            &format!(
+                r#"#!/bin/sh
+d='{d}'
+n=$(ls "$d/calls" | wc -l)
+printf '%s\0' "$@" > "$d/calls/$(printf %04d "$n")"
+case "$1" in
+  has-session) [ -e "$d/session" ] || exit 1 ;;
+  list-windows) [ -e "$d/windows" ] && cat "$d/windows" ;;
+  display-message) [ -e "$d/alive" ] || exit 1; cat "$d/alive" ;;
+  capture-pane)
+    [ -e "$d/dead" ] && exit 1
+    i=$(cat "$d/cap" 2>/dev/null || echo 0); i=$((i+1)); echo "$i" > "$d/cap"
+    [ -e "$d/screens/$i" ] || i=$(ls "$d/screens" | sort -n | tail -1)
+    cat "$d/screens/$i" ;;
+esac
+exit 0
+"#
+            ),
+        );
+        let claude = dir.join("claude");
+        script(
+            &claude,
+            &format!(
+                r#"#!/bin/sh
+d='{d}'
+pwd > "$d/claude.pwd"
+printf '%s\0' "$@" > "$d/claude.args"
+printf '%s' "$CREWHALL_WORKER" > "$d/claude.env"
+case "$1" in
+  --bg) echo 'Starting background service…'; echo 'backgrounded · abc12345 · Eve' ;;
+  logs) printf '\033[1mold\033[0m\nfirst\r\nsecond\n' ;;
+esac
+exit 0
+"#
+            ),
+        );
+        Fake { dir, tmux, claude }
+    }
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    impl Fake {
+        fn tools(&self, with_tmux: bool) -> Tools {
+            Tools {
+                tmux: with_tmux.then(|| self.tmux.clone()),
+                claude: self.claude.clone(),
+                exe: PathBuf::from("/opt/crew hall/crewhall"),
+                ready: Duration::from_secs(2),
+                poll: Duration::from_millis(5),
+            }
+        }
+        fn touch(&self, name: &str, body: &str) {
+            fs::write(self.dir.join(name), body).unwrap();
+        }
+        fn calls(&self) -> Vec<Vec<String>> {
+            let mut names: Vec<_> = fs::read_dir(self.dir.join("calls"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            names.sort();
+            names
+                .iter()
+                .map(|p| nul_split(&fs::read_to_string(p).unwrap()))
+                .collect()
+        }
+        /// The keys sent, in order: a key name, or `text:<typed text>` for `send-keys -l`.
+        fn keys(&self) -> Vec<String> {
+            self.calls()
+                .into_iter()
+                .filter(|c| c[0] == "send-keys")
+                .map(|c| {
+                    let last = c.last().unwrap().clone();
+                    if c.iter().any(|a| a == "-l") {
+                        format!("text:{last}")
+                    } else {
+                        last
+                    }
+                })
+                .collect()
+        }
+        fn claude_args(&self) -> Vec<String> {
+            nul_split(&fs::read_to_string(self.dir.join("claude.args")).unwrap())
+        }
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.dir.join(name)).unwrap()
+        }
+    }
+
+    fn nul_split(s: &str) -> Vec<String> {
+        s.split('\0').filter(|a| !a.is_empty()).map(String::from).collect()
+    }
+
+    fn after<'a>(args: &'a [String], flag: &str) -> &'a str {
+        let i = args
+            .iter()
+            .position(|a| a == flag)
+            .unwrap_or_else(|| panic!("no {flag} in {args:?}"));
+        &args[i + 1]
+    }
+
+    /// Worker Eve (model opus, effort high) with task R5 running in its own worktree folder.
+    fn eve(e: &Env) -> Task {
+        add_worker(&e.ctx, "Eve");
+        let mut crew = load_crew(&e.ctx).unwrap();
+        crew.workers[0].model = Some("opus".into());
+        crew.workers[0].effort = Some("high".into());
+        save_crew(&e.ctx, &crew).unwrap();
+        add_task(e, "R5")
+    }
+
+    fn add_task(e: &Env, id: &str) -> Task {
+        let wt = e.ctx.worktrees_dir().join(format!("eve-{}", id.to_lowercase()));
+        fs::create_dir_all(&wt).unwrap();
+        let t = Task {
+            id: id.into(),
+            title: "launch".into(),
+            worker: "eve".into(),
+            branch: format!("feat/{}-launch", id.to_lowercase()),
+            worktree: wt.canonicalize().unwrap().to_string_lossy().into_owned(),
+            brief: format!("crew/briefs/{}-launch.md", id.to_lowercase()),
+            state: TaskState::Running,
+            sha: None,
+            created: now(),
+            updated: now(),
+        };
+        update_tasks(&e.ctx, |ts| {
+            ts.tasks.push(t.clone());
+            Ok(())
+        })
+        .unwrap();
+        t
+    }
+
+    fn record(e: &Env, target: Option<&str>, session_id: Option<&str>) {
+        update_sessions(&e.ctx, |s| {
+            s.sessions.push(SessionRecord {
+                worker: "eve".into(),
+                tmux_target: target.map(String::from),
+                cli: "claude".into(),
+                worktree: "/tmp/wt".into(),
+                task: Some("R5".into()),
+                session_id: session_id.map(String::from),
+                transcript: None,
+                started: now(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn args(worker: &str) -> LaunchArgs {
+        LaunchArgs {
+            worker: worker.into(),
+            task: None,
+        }
+    }
+
+    const FIRST: &str = "Read `crew/protocol.md` and your brief `crew/briefs/r5-launch.md`, then do the task.";
+
+    #[test]
+    fn screens_are_told_apart() {
+        assert_eq!(classify(TRUST_NO), Screen::Trust { on_yes: false });
+        assert_eq!(classify(TRUST_YES), Screen::Trust { on_yes: true });
+        assert_eq!(classify(POPUP), Screen::Dialog);
+        assert_eq!(classify(PERMISSION), Screen::Dialog);
+        assert_eq!(classify(SUGGESTION), Screen::Ready);
+        assert_eq!(classify(HISTORY), Screen::Ready);
+        assert_eq!(classify(STARTING), Screen::Starting);
+        assert_eq!(classify(SHELL_PROMPT), Screen::Starting);
+    }
+
+    #[test]
+    fn launch_in_tmux_passes_the_flags_answers_the_dialogs_and_records_the_window() {
+        let e = env();
+        let task = eve(&e);
+        let f = fake(&e, &[STARTING, TRUST_NO, TRUST_YES, POPUP, SUGGESTION]);
+        launch_with(&e.ctx, &f.tools(true), &args("Eve")).unwrap();
+
+        let calls = f.calls();
+        let new = calls.iter().find(|c| c[0] == "new-session").expect("a new session");
+        assert_eq!(after(new, "-s"), "crewhall");
+        assert!(new.iter().any(|a| a == "-d"));
+        assert_eq!(after(new, "-n"), "eve");
+        assert_eq!(after(new, "-c"), task.worktree);
+        assert_eq!(after(new, "-e"), "CREWHALL_WORKER=eve");
+        let claude = new.iter().position(|a| *a == f.claude.to_string_lossy()).unwrap();
+        let cl = &new[claude..];
+        assert_eq!(after(cl, "--name"), "Eve");
+        assert_eq!(after(cl, "--permission-mode"), "default");
+        assert_eq!(after(cl, "--model"), "opus");
+        assert_eq!(after(cl, "--effort"), "high");
+        let prompt = after(cl, "--append-system-prompt");
+        assert!(
+            prompt.contains("# Worker") && !prompt.contains("description:"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Eve") && prompt.contains("R5") && prompt.contains("crew/briefs/r5-launch.md"));
+
+        let settings = after(cl, "--settings");
+        assert_eq!(Path::new(settings), e.ctx.run_dir().join("settings/eve.json"));
+        let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(settings).unwrap()).unwrap();
+        for ev in [
+            "PreToolUse",
+            "PermissionRequest",
+            "UserPromptSubmit",
+            "Stop",
+            "SessionStart",
+            "SessionEnd",
+            "PreCompact",
+        ] {
+            let cmd = json["hooks"][ev][0]["hooks"][0]["command"].as_str().unwrap();
+            assert_eq!(cmd, format!("'/opt/crew hall/crewhall' hook {ev}"));
+        }
+        assert_eq!(json["hooks"]["PreToolUse"][0]["matcher"], "*");
+
+        // Trust (Down onto "Yes", Enter), Escape the popup, clear the suggestion, then type.
+        assert_eq!(
+            f.keys(),
+            vec![
+                "Down",
+                "Enter",
+                "Escape",
+                "End",
+                "C-u",
+                &format!("text:{FIRST}"),
+                "Enter"
+            ]
+        );
+        let s = sessions(&e.ctx).unwrap();
+        assert_eq!(s.sessions.len(), 1);
+        let r = &s.sessions[0];
+        assert_eq!(r.tmux_target.as_deref(), Some("crewhall:eve"));
+        assert_eq!(r.worktree, task.worktree);
+        assert_eq!(r.task.as_deref(), Some("R5"));
+        assert_eq!(r.session_id, None);
+
+        // A second launch is refused while the record exists.
+        assert!(launch_with(&e.ctx, &f.tools(true), &args("eve")).is_err());
+    }
+
+    #[test]
+    fn an_existing_tmux_session_gets_a_new_window() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[SUGGESTION]);
+        f.touch("session", "");
+        launch_with(&e.ctx, &f.tools(true), &args("eve")).unwrap();
+        let calls = f.calls();
+        assert!(!calls.iter().any(|c| c[0] == "new-session"));
+        let new = calls.iter().find(|c| c[0] == "new-window").unwrap();
+        assert_eq!(after(new, "-t"), "=crewhall:");
+        assert_eq!(after(new, "-n"), "eve");
+    }
+
+    #[test]
+    fn a_taken_window_name_is_refused() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[SUGGESTION]);
+        f.touch("session", "");
+        f.touch("windows", "zsh\neve\n");
+        let err = launch_with(&e.ctx, &f.tools(true), &args("eve")).unwrap_err();
+        assert!(format!("{err:#}").contains("already"), "{err:#}");
+        assert!(sessions(&e.ctx).unwrap().sessions.is_empty());
+    }
+
+    fn assert_background(e: &Env, f: &Fake, task: &Task) {
+        let a = f.claude_args();
+        assert_eq!(a[0], "--bg");
+        assert!(!a.iter().any(|x| x == "-w" || x == "--worktree"), "{a:?}");
+        assert_eq!(after(&a, "--name"), "Eve");
+        assert_eq!(after(&a, "--permission-mode"), "default");
+        assert_eq!(
+            Path::new(after(&a, "--settings")),
+            e.ctx.run_dir().join("settings/eve.json")
+        );
+        assert!(after(&a, "--append-system-prompt").contains("# Worker"));
+        assert_eq!(after(&a, "--model"), "opus");
+        assert_eq!(a.last().unwrap(), FIRST);
+        assert_eq!(f.read("claude.pwd").trim(), task.worktree);
+        assert_eq!(f.read("claude.env"), "eve");
+        let s = sessions(&e.ctx).unwrap();
+        assert_eq!(s.sessions.len(), 1);
+        assert_eq!(s.sessions[0].tmux_target, None);
+        assert_eq!(s.sessions[0].session_id.as_deref(), Some("abc12345"));
+        assert_eq!(s.sessions[0].worktree, task.worktree);
+    }
+
+    #[test]
+    fn without_tmux_the_worker_starts_in_the_background_with_the_same_settings() {
+        let e = env();
+        let task = eve(&e);
+        let f = fake(&e, &[]);
+        launch_with(&e.ctx, &f.tools(false), &args("eve")).unwrap();
+        assert_background(&e, &f, &task);
+        assert!(f.calls().is_empty());
+    }
+
+    #[test]
+    fn a_window_that_dies_falls_back_to_the_background() {
+        let e = env();
+        let task = eve(&e);
+        let f = fake(&e, &[STARTING]);
+        f.touch("dead", "");
+        launch_with(&e.ctx, &f.tools(true), &args("eve")).unwrap();
+        assert_background(&e, &f, &task);
+        assert!(f.keys().is_empty());
+    }
+
+    #[test]
+    fn a_window_that_never_gets_ready_is_closed_by_its_exact_target_before_the_fallback() {
+        let e = env();
+        let task = eve(&e);
+        let f = fake(&e, &[STARTING]);
+        f.touch("alive", "claude\n");
+        let mut t = f.tools(true);
+        t.ready = Duration::from_millis(50);
+        launch_with(&e.ctx, &t, &args("eve")).unwrap();
+        let kills: Vec<_> = f.calls().into_iter().filter(|c| c[0] == "kill-window").collect();
+        assert_eq!(kills, vec![vec!["kill-window", "-t", "=crewhall:=eve"]]);
+        assert!(f.keys().is_empty());
+        assert_background(&e, &f, &task);
+    }
+
+    #[test]
+    fn launch_needs_exactly_one_open_task() {
+        let e = env();
+        add_worker(&e.ctx, "Eve");
+        let f = fake(&e, &[SUGGESTION]);
+        assert!(
+            format!("{:#}", launch_with(&e.ctx, &f.tools(true), &args("eve")).unwrap_err()).contains("no open task")
+        );
+        add_task(&e, "R5");
+        add_task(&e, "R6");
+        let err = launch_with(&e.ctx, &f.tools(true), &args("eve")).unwrap_err();
+        assert!(format!("{err:#}").contains("--task"), "{err:#}");
+        let a = LaunchArgs {
+            worker: "eve".into(),
+            task: Some("r6".into()),
+        };
+        launch_with(&e.ctx, &f.tools(true), &a).unwrap();
+        assert!(sessions(&e.ctx).unwrap().sessions[0].worktree.ends_with("eve-r6"));
+    }
+
+    #[test]
+    fn say_clears_a_suggestion_before_typing() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[SUGGESTION]);
+        f.touch("alive", "claude\n");
+        record(&e, Some("crewhall:eve"), None);
+        send_with(&e.ctx, &f.tools(true), "Eve", "-n hello").unwrap();
+        assert_eq!(f.keys(), vec!["End", "C-u", "text:-n hello", "Enter"]);
+        let typed = f.calls().into_iter().find(|c| c.iter().any(|a| a == "-l")).unwrap();
+        assert_eq!(typed, vec!["send-keys", "-t", "=crewhall:=eve", "-l", "--", "-n hello"]);
+    }
+
+    #[test]
+    fn say_refuses_a_bare_shell_pane_and_a_missing_session() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[SUGGESTION]);
+        assert!(format!("{:#}", send_with(&e.ctx, &f.tools(true), "eve", "hi").unwrap_err()).contains("no session"));
+        record(&e, Some("crewhall:eve"), None);
+        for shell in ["zsh", "-bash", "dash"] {
+            f.touch("alive", &format!("{shell}\n"));
+            let err = send_with(&e.ctx, &f.tools(true), "eve", "hi").unwrap_err();
+            assert!(format!("{err:#}").contains("bare shell"), "{err:#}");
+        }
+        assert!(f.keys().is_empty());
+    }
+
+    #[test]
+    fn say_refuses_a_background_session() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[]);
+        record(&e, None, Some("abc12345"));
+        let err = send_with(&e.ctx, &f.tools(true), "eve", "hi").unwrap_err();
+        assert!(format!("{err:#}").contains("claude attach abc12345"), "{err:#}");
+    }
+
+    #[test]
+    fn capture_reads_the_pane_or_the_background_log() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[HISTORY]);
+        record(&e, Some("crewhall:eve"), None);
+        let got = capture_with(&e.ctx, &f.tools(true), "eve", 2).unwrap();
+        let want: Vec<&str> = HISTORY.trim_end().lines().collect();
+        assert_eq!(got, want[want.len() - 2..].join("\n"));
+        let cap = f.calls().into_iter().find(|c| c[0] == "capture-pane").unwrap();
+        assert_eq!(after(&cap, "-t"), "=crewhall:=eve");
+
+        update_sessions(&e.ctx, |s| {
+            s.sessions.clear();
+            Ok(())
+        })
+        .unwrap();
+        record(&e, None, Some("abc12345"));
+        assert_eq!(capture_with(&e.ctx, &f.tools(true), "eve", 2).unwrap(), "first\nsecond");
+        assert_eq!(f.claude_args(), vec!["logs", "abc12345"]);
+    }
+
+    #[test]
+    fn stop_kills_the_exact_window_and_forgets_the_session() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[]);
+        f.touch("alive", "claude\n");
+        record(&e, Some("crewhall:eve"), None);
+        stop_with(&e.ctx, &f.tools(true), "eve").unwrap();
+        let kills: Vec<_> = f.calls().into_iter().filter(|c| c[0].starts_with("kill")).collect();
+        assert_eq!(kills, vec![vec!["kill-window", "-t", "=crewhall:=eve"]]);
+        assert!(sessions(&e.ctx).unwrap().sessions.is_empty());
+
+        record(&e, None, Some("abc12345"));
+        stop_with(&e.ctx, &f.tools(true), "eve").unwrap();
+        assert_eq!(f.claude_args(), vec!["stop", "abc12345"]);
+        assert!(sessions(&e.ctx).unwrap().sessions.is_empty());
+        assert!(Path::new(&load_task_worktree(&e)).exists());
+    }
+
+    fn load_task_worktree(e: &Env) -> String {
+        core::load_tasks(&e.ctx).unwrap().tasks[0].worktree.clone()
+    }
+
+    #[test]
+    fn grid_shows_worker_windows_without_moving_or_killing_them() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[]);
+        f.touch("alive", "claude\n");
+        record(&e, Some("crewhall:eve"), None);
+        grid_with(&e.ctx, &f.tools(true)).unwrap();
+        let calls = f.calls();
+        for c in &calls {
+            assert!(!["join-pane", "move-pane", "swap-pane", "move-window", "break-pane"].contains(&c[0].as_str()));
+            if c[0].starts_with("kill") {
+                assert_eq!(after(c, "-t"), "=crewhall:=grid", "{c:?}");
+            }
+        }
+        let new = calls.iter().find(|c| c[0] == "new-window").unwrap();
+        assert_eq!(after(new, "-n"), "grid");
+        assert!(new.iter().any(|a| a == "attach"));
+    }
+
+    #[test]
+    fn run_reports_busy_then_idle_or_stopped_and_logs_the_output() {
+        let e = env();
+        let task = eve(&e);
+        let state = e.ctx.state_dir().join("eve.json");
+        let cmd = |code: i32| {
+            vec![
+                "sh".to_string(),
+                "-c".into(),
+                format!(
+                    "cat '{}'; pwd; echo \"w=$CREWHALL_WORKER\"; echo oops >&2; exit {code}",
+                    state.display()
+                ),
+            ]
+        };
+        assert_eq!(run(&e.ctx, "eve", &cmd(0)).unwrap(), 0);
+        assert_eq!(core::read_state(&e.ctx, "eve").unwrap().unwrap().state, RunState::Idle);
+        let log = fs::read_to_string(e.ctx.run_dir().join("logs/eve.log")).unwrap();
+        assert!(log.contains("\"busy\""), "{log}");
+        assert!(
+            log.contains(&task.worktree) && log.contains("w=eve") && log.contains("oops"),
+            "{log}"
+        );
+
+        assert_eq!(run(&e.ctx, "eve", &cmd(3)).unwrap(), 3);
+        assert_eq!(
+            core::read_state(&e.ctx, "eve").unwrap().unwrap().state,
+            RunState::Stopped
+        );
+    }
+
+    /// Uses the real tmux: one session with a unique name, killed by its exact name when the test ends.
+    #[test]
+    fn real_tmux_capture_works_and_a_bare_shell_is_refused() {
+        let Some(tmux) = on_path("tmux") else {
+            eprintln!("skipped: tmux is not on PATH");
+            return;
+        };
+        struct Kill<'a>(&'a Path, String);
+        impl Drop for Kill<'_> {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new(self.0)
+                    .args(["kill-session", "-t", &format!("={}", self.1)])
+                    .status();
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("crewhall-r5-test-{}-{nanos}", std::process::id());
+        let ok = std::process::Command::new(&tmux)
+            .args(["new-session", "-d", "-s", &name, "-n", "w", "-x", "80", "-y", "20"])
+            .args(["sh", "-c", "echo REAL-TMUX-MARK; exec sh"])
+            .status()
+            .unwrap()
+            .success();
+        let _kill = Kill(&tmux, name.clone());
+        assert!(ok, "tmux new-session failed");
+
+        let e = env();
+        eve(&e);
+        record(&e, Some(&format!("{name}:w")), None);
+        let t = Tools {
+            tmux: Some(tmux.clone()),
+            claude: PathBuf::from("/nonexistent/claude"),
+            exe: PathBuf::from("/nonexistent/crewhall"),
+            ready: Duration::from_secs(2),
+            poll: Duration::from_millis(50),
+        };
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen = capture_with(&e.ctx, &t, "eve", 10).unwrap();
+            if seen.contains("REAL-TMUX-MARK") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(seen.contains("REAL-TMUX-MARK"), "{seen}");
+        let err = send_with(&e.ctx, &t, "eve", "never typed").unwrap_err();
+        assert!(format!("{err:#}").contains("bare shell"), "{err:#}");
+    }
 }
