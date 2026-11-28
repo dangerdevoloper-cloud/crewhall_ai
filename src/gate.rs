@@ -56,14 +56,15 @@ pub fn merge(ctx: &Ctx) -> Result<()> {
         }
     }
 
+    // Push first: if the remote refuses, nothing local has moved and the gate result stays valid for a retry.
+    if git::run(root, &["remote"])?.lines().any(|l| l == "origin") {
+        push_main(root, merged, &main)?;
+    }
     let head = git::run(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     if head.as_deref() == Some(main.as_str()) {
         git::run(root, &["merge", "--ff-only", merged])?;
     } else {
         git::run(root, &["update-ref", &format!("refs/heads/{main}"), merged, &r.base])?;
-    }
-    if git::run(root, &["remote"])?.lines().any(|l| l == "origin") {
-        git::run(root, &["push", "origin", &format!("{merged}:refs/heads/{main}")])?;
     }
 
     let short = &merged[..merged.len().min(7)];
@@ -179,6 +180,24 @@ fn next_gate_id(ctx: &Ctx) -> String {
 type Outcome = (Option<String>, Vec<StepResult>, Option<String>);
 
 /// Merge every branch into the scratch worktree, then run the steps. A conflict runs no step.
+/// Push the merged sha to origin's main without force. `CREWHALL_MERGE=1` tells the main-branch pre-push lock that
+/// this push comes from a green gate.
+fn push_main(root: &Path, merged: &str, main: &str) -> Result<()> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["push", "origin", &format!("{merged}:refs/heads/{main}")])
+        .env("CREWHALL_MERGE", "1")
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "push to origin {main} was refused: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 fn merge_and_test(ctx: &Ctx, id: &str, scratch: &Path, tips: &[BranchTip], steps: &[GateStep]) -> Result<Outcome> {
     for t in tips {
         // The tested sha, not the branch name, so a commit landing mid-gate is never merged untested.

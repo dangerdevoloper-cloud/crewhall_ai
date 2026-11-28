@@ -117,6 +117,9 @@ pub fn messages_for(ctx: &Ctx, reader: &str, unread_only: bool) -> Result<Vec<Me
 }
 
 pub fn mark_read(ctx: &Ctx, id: &str, reader: &str) -> Result<Message> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        bail!("not a message id: {id}");
+    }
     let p = ctx.inbox_dir().join(format!("{id}.json"));
     if !p.exists() {
         bail!("no message {id}");
@@ -210,6 +213,12 @@ mod tests {
             created: String::new(),
             read_by: vec![],
         }
+    }
+
+    #[test]
+    fn a_message_id_cannot_leave_the_inbox() {
+        let e = env();
+        assert!(mark_read(&e.ctx, "../crew", "ava").is_err());
     }
 
     #[test]
