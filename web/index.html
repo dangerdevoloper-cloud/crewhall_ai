@@ -1,1 +1,124 @@
-<!doctype html><title>Crewhall</title><p>The console is being built.</p>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crewhall</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <span class="brand"><span aria-hidden="true">◆</span>CREWHALL</span>
+    <nav class="tabs" aria-label="Pages">
+      <button class="tab on" data-tab="conductor" aria-current="page"><span class="c-gold" aria-hidden="true">◆</span>Conductor<span class="n">claude code</span><span class="need" id="tab-need" hidden></span></button>
+      <button class="tab" data-tab="workers"><span aria-hidden="true">▦</span>Workers<span class="n" id="tab-workers"></span></button>
+      <button class="tab" data-tab="notes"><span aria-hidden="true">¶</span>Notes</button>
+      <button class="tab" data-tab="decisions"><span aria-hidden="true">§</span>Decisions</button>
+      <button class="tab" data-tab="tracker"><span aria-hidden="true">▤</span>Tracker</button>
+      <button class="tab" data-tab="inbox"><span aria-hidden="true">✉&#xFE0E;</span>Inbox<span class="need" id="tab-inbox" hidden></span></button>
+    </nav>
+    <h1 class="title" id="title">Conductor</h1>
+    <span class="spacer"></span>
+    <div class="sum" id="sum"></div>
+    <div class="seg mode" role="group" aria-label="Who decides">
+      <button data-mode="ask" aria-pressed="false">Ask me</button>
+      <button data-mode="auto" aria-pressed="false">Conductor decides</button>
+    </div>
+    <button class="btn" id="theme">Ivory</button>
+  </header>
+
+  <div class="banner" id="frozen" role="alert" hidden></div>
+
+  <main class="cpage" id="page-conductor">
+    <section class="cterm" aria-label="Conductor activity">
+      <div class="chead">
+        <span class="slot c-gold">◆</span>
+        <span class="nm">Conductor</span>
+        <span class="cli claude">claude code</span>
+        <span class="meta" id="cmeta"></span>
+        <span class="spacer"></span>
+        <span class="badge" id="cbadge"></span>
+      </div>
+      <div class="scroll"><div class="lines" id="feed"></div></div>
+      <label class="prompt">
+        <span class="p" aria-hidden="true">›</span>
+        <input id="cinput" autocomplete="off" placeholder="Tell the conductor what to do · it goes to the conductor's inbox" aria-label="Message the conductor">
+        <span class="kbd" aria-hidden="true">⏎</span>
+      </label>
+      <div class="sline" id="csline"></div>
+    </section>
+
+    <aside class="cside">
+      <section class="panel" id="queue-panel" aria-label="Needs you">
+        <div class="phead"><span class="over" id="queue-title">Needs you</span><span class="cnt" id="queue-cnt"></span></div>
+        <p class="auton" id="auton" hidden>The conductor handles permissions, hand-over reviews, gates and merges itself and writes each one to its log. Only the list below stays yours.</p>
+        <div class="qlist" id="queue"></div>
+        <p class="hint" id="queue-empty" hidden></p>
+        <ul class="never" aria-label="Never done by the conductor or a worker">
+          <li class="over" style="margin-bottom: 2px">Never by the conductor or a worker</li>
+          <li><span aria-hidden="true">✕</span>Delete files, data or databases</li>
+          <li><span aria-hidden="true">✕</span>Restart a server or a service</li>
+          <li><span aria-hidden="true">✕</span>Delete branches or undo merges (force-push, reset --hard, history rewrite)</li>
+          <li><span aria-hidden="true">✕</span>Change logins or credentials (.env, passwords, tokens, keys)</li>
+        </ul>
+      </section>
+
+      <section class="panel" id="review" aria-label="Hand-over review" hidden></section>
+
+      <section class="panel" aria-label="Workers">
+        <div class="phead"><span class="over">Workers</span><span class="spacer"></span><button class="btn small" data-tab="workers">Open all ▦</button></div>
+        <div class="wlist" id="wlist"></div>
+      </section>
+
+      <section class="panel" id="gate" aria-label="Gate"></section>
+    </aside>
+  </main>
+
+  <main class="wgrid" id="page-workers" aria-label="Worker panes" hidden></main>
+
+  <main class="npage" id="page-notes" hidden>
+    <aside class="panel ntree">
+      <label class="field"><span class="over">Search</span><input type="search" id="nsearch" autocomplete="off" placeholder="Search crew/ · Enter" aria-label="Search notes"></label>
+      <nav class="tree" id="tree" aria-label="Files"></nav>
+    </aside>
+    <section class="panel nedit" aria-label="Editor">
+      <div class="phead"><span class="npath" id="npath">Pick a note</span><span class="dirty" id="ndirty" hidden>● unsaved</span><span class="spacer"></span><button class="btn small primary" id="nsave" disabled>Save <span class="kbd">Ctrl S</span></button></div>
+      <textarea id="ntext" class="ntext" spellcheck="false" aria-label="Note text" disabled></textarea>
+    </section>
+    <div class="nside">
+      <section class="panel" aria-label="Preview"><div class="phead"><span class="over">Preview</span></div><div class="md" id="npreview"><p class="hint">The preview shows the saved note.</p></div></section>
+      <section class="panel" aria-label="Backlinks"><div class="phead"><span class="over">Backlinks</span></div><div class="blist" id="nback"><p class="hint">None</p></div></section>
+    </div>
+  </main>
+
+  <main class="panel dpage" id="page-decisions" hidden>
+    <div class="phead">
+      <span class="over">Decision register</span><span class="spacer"></span>
+      <label class="field inline"><span class="over">Status</span><select id="dfilter" aria-label="Status"><option value="">All</option></select></label>
+    </div>
+    <div class="dwrap"><div class="dtable" id="dlist" role="table" aria-label="Decisions"></div></div>
+  </main>
+
+  <main class="board" id="page-tracker" hidden></main>
+
+  <main class="ipage" id="page-inbox" hidden>
+    <section class="panel ilist" aria-label="Messages">
+      <div class="phead"><span class="over">Inbox of</span><div class="seg fit" role="group" aria-label="Reader" id="readers"></div></div>
+      <div class="mlist" id="mlist"></div>
+    </section>
+    <form class="panel isend" id="isend" aria-label="Send a message">
+      <div class="phead"><span class="over">Send a note or a question</span></div>
+      <label class="field"><span class="over">To</span><select id="ito"></select></label>
+      <label class="field"><span class="over">Kind</span><select id="ikind"><option value="note">note</option><option value="question">question</option><option value="proposal">proposal</option></select></label>
+      <label class="field"><span class="over">Task</span><input id="itask" autocomplete="off" placeholder="R12 (optional)"></label>
+      <label class="field"><span class="over">Text</span><textarea id="ibody" rows="5" required></textarea></label>
+      <button class="btn primary" type="submit">Send</button>
+    </form>
+  </main>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
