@@ -72,6 +72,25 @@
       </section>
 
       <section class="panel" id="gate" aria-label="Gate"></section>
+
+      <section class="panel spawn" aria-label="Spawn a worker">
+        <div class="phead"><span class="over">Spawn a worker</span></div>
+        <label class="field"><span class="over">Name</span><input id="sname" autocomplete="off" placeholder="A first name, e.g. Finn"></label>
+        <div class="seg" role="group" aria-label="CLI for the new worker" id="sclis">
+          <button data-act="cli" data-id="claude" aria-pressed="true">claude</button>
+          <button data-act="cli" data-id="codex" aria-pressed="false">codex</button>
+          <button data-act="cli" data-id="gemini" aria-pressed="false">gemini</button>
+          <button data-act="cli" data-id="aider" aria-pressed="false">aider</button>
+        </div>
+        <p class="hint" id="shint" style="margin: 10px 0 12px"></p>
+        <div class="srow">
+          <label class="field"><span class="over">Model</span><input id="smodel" autocomplete="off" placeholder="default"></label>
+          <label class="field"><span class="over">Effort</span><select id="seffort"><option value="">default</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></label>
+        </div>
+        <button class="btn" id="sgo" data-act="spawn" disabled>+ Spawn</button>
+        <div class="over sesshead">Sessions</div>
+        <ul class="sessions" id="sessions" aria-label="Worker sessions"></ul>
+      </section>
     </aside>
   </main>
 

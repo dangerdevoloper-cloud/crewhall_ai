@@ -47,12 +47,13 @@ function fresh(opts = {}) {
     { id: 'R7', title: 'Telegram bot', worker: 'ben', branch: 'feat/r7-telegram', state: 'running', sha: null, updated: '2026-11-29T05:00:00Z' },
     { id: 'R8', title: 'Local web server', worker: 'jack', branch: 'feat/r8-web', state: 'handed_over', sha: 'b81f04c2e7a1d3f5b9c0e2a4f6d8b1c3e5a7f9d0', updated: '2026-11-29T05:02:00Z' },
   ];
+  // context_pct 50 / 80 / 95 cover the meter's plain, amber and red bands (R14).
   const crew = [
-    { id: 'ava', name: 'Ava', cli: 'claude', state: 'busy', since: '2026-11-29T04:58:00Z' },
-    { id: 'ben', name: 'Ben', cli: 'codex', state: 'waiting', since: '2026-11-29T05:06:00Z' },
-    { id: 'jack', name: 'Jack', cli: 'claude', state: 'idle', since: '2026-11-29T05:02:00Z' },
-    { id: 'kate', name: 'Kate', cli: 'gemini', state: 'limit', since: '2026-11-29T04:40:00Z' },
-    { id: 'dana', name: 'Dana', cli: 'aider', state: 'stopped', since: '2026-11-29T04:31:00Z' },
+    { id: 'ava', name: 'Ava', cli: 'claude', model: 'opus', effort: 'high', areas: ['src/launch.rs'], context_pct: 50, session: 'crewhall:ava', task_started: '2026-11-29T04:58:55Z', state: 'busy', since: '2026-11-29T04:58:00Z' },
+    { id: 'ben', name: 'Ben', cli: 'codex', model: null, effort: null, areas: ['src/telegram.rs'], context_pct: 80, session: 'crewhall:ben', task_started: '2026-11-29T05:00:00Z', state: 'waiting', since: '2026-11-29T05:06:00Z' },
+    { id: 'jack', name: 'Jack', cli: 'claude', model: 'sonnet', effort: null, areas: ['src/web.rs'], context_pct: 95, session: 'background', task_started: '2026-11-29T03:06:00Z', state: 'idle', since: '2026-11-29T05:02:00Z' },
+    { id: 'kate', name: 'Kate', cli: 'gemini', model: null, effort: null, areas: ['web/**'], context_pct: null, session: null, task_started: '2026-11-29T04:20:00Z', state: 'limit', since: '2026-11-29T04:40:00Z' },
+    { id: 'dana', name: 'Dana', cli: 'aider', model: null, effort: null, areas: [], context_pct: null, session: null, task_started: '2026-11-29T04:00:00Z', state: 'stopped', since: '2026-11-29T04:31:00Z' },
   ];
   const msg = (id, from, to, kind, task, body, extra = {}) => ({ id, from, to, kind, ...(task ? { task } : {}), body, created: `2026-11-29T${id.slice(9, 11)}:${id.slice(11, 13)}:00Z`, read_by: [], ...extra });
   const messages = [
@@ -95,7 +96,11 @@ function report() {
   const waiting = [];
   const workers = S.crew.map((w) => {
     if (ask && w.state === 'waiting') waiting.push({ kind: 'waiting', from: w.id, task: null, text: `${w.name} is waiting for a permission or an answer`, message: null });
-    return { id: w.id, name: w.name, cli: w.cli, state: w.state, since: w.since, tasks: S.tasks.filter((t) => t.worker === w.id && t.state !== 'merged'), unread: unread(w.id).length };
+    const tasks = S.tasks.filter((t) => t.worker === w.id && t.state !== 'merged');
+    return {
+      id: w.id, name: w.name, cli: w.cli, model: w.model, effort: w.effort, areas: w.areas, state: w.state, since: w.since,
+      context_pct: w.context_pct, session: w.session, task_started: tasks.length ? w.task_started : null, tasks, unread: unread(w.id).length,
+    };
   });
   const cond = unread('conductor');
   const owner = unread('owner');
@@ -142,7 +147,7 @@ function files() {
 
 const PANES = {
   ava: '● Building the launch command for tmux windows.\n  ⎿ Ran 2 shell commands\n✓ cargo test launch:: 9 passed\n● Writing the hand-over.',
-  ben: '● The bot answers the owner only.\n! Allow cargo add teloxide?\n  ⎿ permission requested',
+  ben: '● The bot answers the owner only.\n! Bash(cargo add teloxide)\nDo you want to proceed?\n❯ 1. Yes\n  2. No',
   jack: '✓ R8 verified at b81f04c2e. Hand-over sent to the conductor.',
 };
 
@@ -237,6 +242,30 @@ const server = http.createServer(async (req, res) => {
     case 'GET /api/pane':
       return PANES[q('worker')] ? send(res, 200, { text: PANES[q('worker')] }) : send(res, 409, { error: `${q('worker')} has no live session` });
     case 'POST /api/say': return PANES[b.worker] ? send(res, 200, { ok: true }) : send(res, 409, { error: `${b.worker} has no live session` });
+    case 'POST /api/permission': {
+      const w = S.crew.find((x) => x.id === b.worker);
+      if (!w || typeof b.allow !== 'boolean') return send(res, 400, { error: 'permission needs { worker, allow }' });
+      if (w.session === 'background') return send(res, 409, { error: `${w.name} runs in the background: answer it with claude attach` });
+      if (w.state !== 'waiting' || !w.session) return send(res, 409, { error: `${w.name} shows no permission dialog` });
+      w.state = b.allow ? 'busy' : 'idle';
+      return send(res, 200, { ok: true });
+    }
+    case 'POST /api/crew/add': {
+      const id = String(b.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+      if (!id || !['claude', 'codex', 'gemini', 'aider'].includes(b.cli)) return send(res, 400, { error: 'crew add needs a name and a known cli' });
+      if (S.crew.some((x) => x.id === id)) return send(res, 409, { error: `a worker ${id} already exists` });
+      S.crew.push({ id, name: b.name, cli: b.cli, model: b.model ?? null, effort: b.effort ?? null, areas: b.areas || [], context_pct: null, session: null, task_started: null, state: 'unknown', since: null });
+      return send(res, 200, { ok: true });
+    }
+    case 'POST /api/launch':
+    case 'POST /api/stop': {
+      const w = S.crew.find((x) => x.id === b.worker);
+      if (!w) return send(res, 400, { error: `no worker ${b.worker}` });
+      const launch = p === '/api/launch';
+      if (launch === !!w.session) return send(res, 409, { error: `${w.name} ${launch ? 'already has' : 'has no'} session` });
+      Object.assign(w, launch ? { session: `crewhall:${w.id}`, state: 'idle' } : { session: null, state: 'stopped' });
+      return send(res, 200, { ok: true });
+    }
     default: return send(res, 404, { error: `no route ${route}` });
   }
 });

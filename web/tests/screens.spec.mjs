@@ -35,6 +35,8 @@ for (const theme of THEMES) {
       mkdirSync(DIR, { recursive: true });
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       await page.addInitScript((t) => { try { localStorage.setItem('crewhall-theme', t); } catch {} }, theme);
+      // A fixed clock, so the elapsed times in the shots match the mock's task start times.
+      await page.clock.install({ time: new Date('2026-11-29T05:10:00Z') });
       for (const tab of TABS) {
         await page.goto('/');
         await prepare(page, tab);
