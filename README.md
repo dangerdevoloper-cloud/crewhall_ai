@@ -1,0 +1,138 @@
+# Crewhall
+
+Crewhall turns the Claude Code session you are already in into the **conductor** of a crew of worker sessions. Each
+worker gets its own git worktree, branch and terminal window. The working rules are built in:
+
+- a written brief before any work starts
+- a numbered decision register
+- a hand-over with proof
+- a look at the result before anything merges
+- a gate on the merged result before main moves
+
+The memory is plain files in `crew/` inside your repository. Sessions can die, restart or compact, and nothing is
+lost. Claude Code itself stays exactly as it is underneath.
+
+```
+you ──► conductor session (Claude Code + the Crewhall plugin)
+            │ briefs, decisions, review, gate, merge
+            ├── Ava   (worker window · worktree · feat/r1-…)
+            ├── Ben   (worker window · worktree · feat/r2-…)
+            └── …
+        crew/  ← the shared memory every session reads and writes through `crewhall`
+```
+
+## Ten-minute start
+
+You need git, tmux, Claude Code and a Rust toolchain. Crewhall runs on Linux, macOS and WSL.
+
+```sh
+# 1. The binary (one static file; every mechanical job runs here and spends no model tokens)
+cargo install --path .            # from a checkout of this repository
+
+# 2. The plugin, inside Claude Code
+/plugin marketplace add /path/to/this/repository
+/plugin install crewhall@crewhall
+/reload-plugins
+
+# 3. In the repository you want to work on, in the session you are already using
+/crewhall build the settings page the way we just discussed
+```
+
+`/crewhall` keeps everything said earlier in the session. It runs `crewhall init` (with your OK) to create `crew/`,
+works out your build, test and lint commands for the gate, and writes down what was already decided. From then on
+it works as the conductor.
+
+Check what your project needs with `crewhall doctor`. It lists missing helper tools, such as Playwright browsers, a
+code graph, `osv-scanner` or `gitleaks`, and installs one only after you say yes.
+
+## How a task runs
+
+| Step | Command (the conductor runs these; you can too) |
+|---|---|
+| A professional brief from however you phrased it | `crewhall brief new R12 settings-page`, then `crewhall brief lint …` must say `ready` |
+| Give it to a worker in its own window | `crewhall assign R12 --worker Ava --brief crew/briefs/r12-settings-page.md` then `crewhall launch Ava` |
+| Watch | `crewhall status`, `crewhall peek Ava`, `crewhall grid`, or the console |
+| The worker hands over with six parts | `crewhall handover R12 --from Ava --sha … --what … --ran … --not-run … --found … --shared … --screens …` |
+| Review | `crewhall accept R12` or `crewhall send-back R12 --reason …` |
+| Gate on the merged result, then merge | `crewhall gate`, then `crewhall merge` |
+
+The gate merges the accepted branches onto main in a scratch worktree and runs every step in `crew/gate.toml`. Each
+step's result comes from its exit code; Crewhall never reads the output to decide. `merge` refuses in three cases:
+the gate was red, main has moved since the gate ran, or a branch has a new commit since the gate ran. It never
+force-pushes.
+
+## Who decides
+
+`crewhall mode ask` is the default. Permissions, hand-over reviews, gates and merges come to you.
+
+`crewhall mode auto` lets the conductor decide these. It logs every decision it makes.
+
+In both modes, some things stay **yours only**. No conductor or worker can do them. A hook blocks each one and sends
+it to you as an "only you" item:
+
+- deleting files, data or databases
+- restarting servers or services
+- deleting branches or undoing merges (force-push, `reset --hard`, revert, rebase, history rewrite)
+- changing logins or credentials (`.env`, passwords, tokens, keys)
+
+Workers also cannot push main. A git pre-push hook refuses any push to main that does not come from `crewhall merge`.
+
+## Memory and tokens
+
+- **Per project:** `crew/` holds `now.md` (one page: goal, open tasks, what waits for you, next), `decisions.md`,
+  `lessons.md`, `briefs/`, `inbox/` and `tasks.json`.
+- **Universal:** `~/.config/crewhall/` holds your preferences and the lessons that apply in every project.
+- **At start and after compaction:** a hook gives the conductor `now.md` and its unread count. Off-topic talk is
+  never written to `crew/`.
+- **Without the model:** status, inbox, claims, the gate, budgets, summaries, notifications and the Telegram bot are
+  all done by the binary. No model tokens are spent on them.
+- **With the model:** only judgment work, such as briefs, reviews and decisions. Small jobs go to a cheaper subagent.
+- **Budgets:** `crewhall budget` shows today's use per worker. Set ceilings in `crew/settings.toml`; at a ceiling,
+  work pauses and you are told.
+
+## The console
+
+`crewhall notepad` serves a local web app at `http://127.0.0.1:7420`. It is bound to localhost only. The tabs:
+
+- **Conductor:** the activity feed, "Needs you" / "Only you", the hand-over review, the gate panel and the mode switch.
+- **Workers:** a live pane for each worker, with an input box.
+- **Notes:** an editor with preview, `[[wikilinks]]`, backlinks and search over `crew/`.
+- **Decisions**, **Tracker** and **Inbox**.
+
+The files stay plain markdown, so Obsidian opens them too.
+
+## Telegram
+
+1. Put `token` and `chat_id` in `~/.config/crewhall/telegram.toml` and `chmod 600` it. Run `crewhall telegram run`
+   without a `chat_id` and send the bot `/start`; it prints your chat id.
+2. Set `telegram = true` in `crew/settings.toml`.
+3. Run `crewhall telegram run`.
+
+The bot answers only your chat. Commands: `/status`, `/summary`, `/waiting` (with buttons), `/mode`, and `/task …`.
+Any plain text you send also goes to the conductor as a new task. Messages carry names, task ids and states, never
+code or secrets.
+
+## Specialists
+
+The plugin includes three reviewers: `data-specialist`, `code-reviewer` (bugs, vulnerabilities, packages that do not
+exist or are typo-squats) and `release-checker` (secrets, hard-coded keys, demo accounts). They only find and report.
+A fix becomes a normal brief through the gate. `crewhall specialists due` tells the conductor which reviewer's turn
+it is; the schedule is `specialist_every_days` in `crew/settings.toml`.
+
+## All commands
+
+`crewhall --help` lists them. Each command name below is followed by what it is for.
+
+- Setup: `init`, `doctor`, `mode`
+- Crew: `crew add|list|rename|remove`, `launch`, `stop`, `say`, `peek`, `grid`, `run`
+- Tasks: `brief new|lint`, `assign`, `handover`, `accept`, `send-back`, `tracker`
+- Gate: `gate`, `merge`, `main-check`, `unfreeze`
+- Messages: `inbox list|send|read`, `notify`, `telegram run|test`
+- Notes: `status`, `tick`, `summary`, `recover`, `decide`, `confirm`, `lesson`, `now`
+- Guards: `claim`, `release`, `claims`, `guard check`, `budget`, `heavy`, `specialists due|done`
+- Integration: `hook`, `mcp`, `pre-push`, `notepad`
+
+## Status
+
+This is version 0.1, the first release. See `DECISIONS.md` for why each part is the way it is and
+`docs/phase0-findings.md` for what Claude Code was proven to allow.
