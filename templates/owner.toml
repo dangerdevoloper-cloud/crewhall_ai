@@ -1,0 +1,2 @@
+# The owner's preferences, read in every project. language: the language the conductor talks to you in.
+language = "en"
