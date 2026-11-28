@@ -313,7 +313,8 @@ fn start_in_tmux(
     claude_args: &[String],
     first: &str,
 ) -> Result<()> {
-    let mut args: Vec<String> = if t.tmux_ok(&["has-session", "-t", &format!("={session}")]) {
+    let new_session = !t.tmux_ok(&["has-session", "-t", &format!("={session}")]);
+    let mut args: Vec<String> = if !new_session {
         vec!["new-window".into(), "-d".into(), "-t".into(), format!("={session}:")]
     } else {
         ["new-session", "-d", "-s", session, "-x", "200", "-y", "50"]
@@ -331,6 +332,10 @@ fn start_in_tmux(
     ]);
     args.extend(claude_args.iter().cloned());
     t.tmux(&args)?;
+    if new_session {
+        // `new-session -e` sets the variable for the whole session; keep it to this worker's window.
+        t.tmux(&["set-environment", "-t", &format!("={session}"), "-u", "CREWHALL_WORKER"])?;
+    }
     let typed = type_when_ready(t, target, first, true);
     if typed.is_err() && t.alive(&exact(target)) {
         t.tmux(&["kill-window", "-t", &exact(target)])?;
@@ -671,7 +676,8 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    // Screens as Claude Code 2.1.332 drew them in phase 0 run 12 (rules shortened).
+    // Screens based on what Claude Code 2.1.332 drew in phase 0 run 12 (rules shortened; the `? for shortcuts`
+    // footer of SUGGESTION and the bare shell prompt were not observed there).
     const TRUST_NO: &str = "────────────────────────────────────────
  Accessing workspace:
  /tmp/x
@@ -932,6 +938,13 @@ exit 0
         assert_eq!(after(new, "-n"), "eve");
         assert_eq!(after(new, "-c"), task.worktree);
         assert_eq!(after(new, "-e"), "CREWHALL_WORKER=eve");
+        assert!(
+            calls.contains(
+                &["set-environment", "-t", "=crewhall", "-u", "CREWHALL_WORKER"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
         let claude = new.iter().position(|a| *a == f.claude.to_string_lossy()).unwrap();
         let cl = &new[claude..];
         assert_eq!(after(cl, "--name"), "Eve");
@@ -995,7 +1008,7 @@ exit 0
         f.touch("session", "");
         launch_with(&e.ctx, &f.tools(true), &args("eve")).unwrap();
         let calls = f.calls();
-        assert!(!calls.iter().any(|c| c[0] == "new-session"));
+        assert!(!calls.iter().any(|c| c[0] == "new-session" || c[0] == "set-environment"));
         let new = calls.iter().find(|c| c[0] == "new-window").unwrap();
         assert_eq!(after(new, "-t"), "=crewhall:");
         assert_eq!(after(new, "-n"), "eve");
