@@ -42,6 +42,9 @@ fn locked<R>(ctx: &Ctx, f: impl FnOnce() -> Result<R>) -> Result<R> {
     crate::store::with_lock(&ctx.locks_dir().join("crew.lock"), f)
 }
 
+/// Ids the crew uses for its roles and addresses; a worker with one would slip past claims and budgets.
+const RESERVED: [&str; 4] = ["conductor", "owner", "all", "crewhall"];
+
 pub fn add(ctx: &Ctx, a: &CrewAddArgs) -> Result<Worker> {
     locked(ctx, || add_unlocked(ctx, a))
 }
@@ -50,6 +53,12 @@ fn add_unlocked(ctx: &Ctx, a: &CrewAddArgs) -> Result<Worker> {
     let id = id_from_name(&a.name);
     if id.is_empty() {
         bail!("a worker name needs a letter or digit: {:?}", a.name);
+    }
+    if RESERVED.contains(&id.as_str()) {
+        bail!(
+            "{:?} is reserved for the crew's own roles; pick another name",
+            a.name.trim()
+        );
     }
     if !CLIS.contains(&a.cli.as_str()) {
         bail!("--cli must be one of {}: {:?}", CLIS.join(", "), a.cli);
@@ -84,6 +93,9 @@ fn rename_unlocked(ctx: &Ctx, old: &str, new: &str) -> Result<Worker> {
     let new = new.trim();
     if new.is_empty() {
         bail!("the new name is empty");
+    }
+    if RESERVED.contains(&id_from_name(new).as_str()) {
+        bail!("{new:?} is reserved for the crew's own roles; pick another name");
     }
     if find_worker(&crew, new).is_some_and(|w| w.id != id) {
         bail!("another worker is already called {new}");
@@ -178,6 +190,30 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn role_names_are_reserved() {
+        let e = env();
+        for n in ["Conductor", "owner", "ALL", "crewhall"] {
+            let a = CrewAddArgs {
+                name: n.into(),
+                areas: vec![],
+                cli: "claude".into(),
+                model: None,
+                effort: None,
+            };
+            assert!(add(&e.ctx, &a).is_err(), "{n}");
+        }
+        let a = CrewAddArgs {
+            name: "Ava".into(),
+            areas: vec![],
+            cli: "claude".into(),
+            model: None,
+            effort: None,
+        };
+        add(&e.ctx, &a).unwrap();
+        assert!(rename(&e.ctx, "Ava", "Owner").is_err());
     }
 
     #[test]

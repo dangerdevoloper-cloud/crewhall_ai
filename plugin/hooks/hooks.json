@@ -2,7 +2,7 @@
   "description": "Crewhall: worker state from session events, the owner-only guard (D3), file claims (D6), memory at start and after compaction (D5).",
   "hooks": {
     "PreToolUse": [
-      { "matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "crewhall hook PreToolUse", "timeout": 10 }] }
+      { "matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob", "hooks": [{ "type": "command", "command": "crewhall hook PreToolUse", "timeout": 10 }] }
     ],
     "PermissionRequest": [
       { "matcher": "*", "hooks": [{ "type": "command", "command": "crewhall hook PermissionRequest", "timeout": 10 }] }

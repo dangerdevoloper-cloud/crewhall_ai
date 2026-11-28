@@ -41,7 +41,49 @@ fn main() {
     }
 }
 
+/// Commands only the conductor (or the owner at a terminal) may run. A worker session carries `CREWHALL_WORKER`;
+/// from there these are refused, so a worker cannot review, gate or merge its own work, change the mode, or answer
+/// another session's prompts (D2).
+fn conductor_only(cmd: &Cmd) -> Option<&'static str> {
+    Some(match cmd {
+        Cmd::Assign(_) => "assign",
+        Cmd::Accept(_) => "accept",
+        Cmd::SendBack(_) => "send-back",
+        Cmd::Gate(_) => "gate",
+        Cmd::Merge => "merge",
+        Cmd::MainCheck => "main-check",
+        Cmd::Unfreeze => "unfreeze",
+        Cmd::Mode { value: Some(_) } => "mode",
+        Cmd::Allow { .. } => "allow",
+        Cmd::Deny { .. } => "deny",
+        Cmd::Say { .. } => "say",
+        Cmd::Launch(_) => "launch",
+        Cmd::Stop { .. } => "stop",
+        Cmd::Decide(_) => "decide",
+        Cmd::Confirm { .. } => "confirm",
+        Cmd::Crew(cli::CrewCmd::Add(_) | cli::CrewCmd::Rename { .. } | cli::CrewCmd::Remove { .. }) => "crew",
+        Cmd::Doctor(a) if a.install.is_some() => "doctor --install",
+        Cmd::Specialists(cli::SpecialistsCmd::Done { .. }) => "specialists done",
+        Cmd::Telegram(_) => "telegram",
+        Cmd::Notepad(_) => "notepad",
+        _ => return None,
+    })
+}
+
+fn refuse_for_workers(cmd: &Cmd, worker: Option<&str>) -> anyhow::Result<()> {
+    if let (Some(name), Some(w)) = (
+        conductor_only(cmd),
+        worker.filter(|w| !w.is_empty() && *w != "conductor"),
+    ) {
+        anyhow::bail!(
+            "`crewhall {name}` is the conductor's; {w} is a worker. Hand over or message the conductor instead."
+        );
+    }
+    Ok(())
+}
+
 fn dispatch(cmd: Cmd) -> anyhow::Result<i32> {
+    refuse_for_workers(&cmd, std::env::var("CREWHALL_WORKER").ok().as_deref())?;
     // Commands that must work before or without crew/.
     match &cmd {
         Cmd::Hook(a) => return hook::run(a),
@@ -96,4 +138,62 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::Hook(_) | Cmd::Guard(_) | Cmd::Init(_) | Cmd::Mcp => unreachable!(),
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Cmd {
+        Cli::parse_from(std::iter::once("crewhall").chain(args.iter().copied())).cmd
+    }
+
+    #[test]
+    fn a_worker_cannot_review_gate_merge_or_steer() {
+        for a in [
+            &["accept", "R1"][..],
+            &["send-back", "R1", "--reason", "x"],
+            &["gate"],
+            &["merge"],
+            &["unfreeze"],
+            &["mode", "auto"],
+            &["allow", "ben"],
+            &["say", "ben", "hi"],
+            &["crew", "add", "Zed"],
+            &["confirm", "D1"],
+        ] {
+            assert!(refuse_for_workers(&parse(a), Some("ava")).is_err(), "{a:?}");
+            assert!(refuse_for_workers(&parse(a), None).is_ok(), "{a:?}");
+            assert!(refuse_for_workers(&parse(a), Some("conductor")).is_ok(), "{a:?}");
+        }
+        for a in [
+            &[
+                "handover",
+                "R1",
+                "--from",
+                "ava",
+                "--sha",
+                "s",
+                "--what",
+                "w",
+                "--ran",
+                "r",
+                "--not-run",
+                "n",
+                "--found",
+                "f",
+                "--shared",
+                "s",
+                "--screens",
+                "s",
+            ][..],
+            &["inbox", "list", "--for", "ava"],
+            &["status"],
+            &["mode"],
+            &["claim", "a.txt", "--worker", "ava"],
+        ] {
+            assert!(refuse_for_workers(&parse(a), Some("ava")).is_ok(), "{a:?}");
+        }
+    }
 }
