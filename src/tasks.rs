@@ -111,6 +111,12 @@ fn message(to: &str, kind: MessageKind, task: &str, body: String) -> Message {
 }
 
 pub fn handover(ctx: &Ctx, a: &HandoverArgs) -> Result<()> {
+    println!("{}", handover_quiet(ctx, a)?);
+    Ok(())
+}
+
+/// The hand-over itself; returns the line to show instead of printing it (the MCP server owns stdout).
+pub fn handover_quiet(ctx: &Ctx, a: &HandoverArgs) -> Result<String> {
     let crew = load_crew(ctx)?;
     let from = find_worker(&crew, &a.from)
         .map(|w| w.id.clone())
@@ -169,8 +175,7 @@ pub fn handover(ctx: &Ctx, a: &HandoverArgs) -> Result<()> {
         screens: a.screens.trim().into(),
     });
     post(ctx, m)?;
-    println!("{id} · handed over · {}", short(&sha));
-    Ok(())
+    Ok(format!("{id} · handed over · {}", short(&sha)))
 }
 
 /// A reviewed hand-over is no longer waiting: mark its messages read for the conductor and the owner, so the

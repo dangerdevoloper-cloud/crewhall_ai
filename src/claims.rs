@@ -25,6 +25,12 @@ pub fn claim(ctx: &Ctx, a: &ClaimArgs) -> Result<()> {
 
 /// `crewhall release <path> --worker <w>`: only the holder or the conductor.
 pub fn release(ctx: &Ctx, a: &ClaimArgs) -> Result<()> {
+    println!("{}", release_quiet(ctx, a)?);
+    Ok(())
+}
+
+/// The release itself; returns the line to show instead of printing it (the MCP server owns stdout).
+pub fn release_quiet(ctx: &Ctx, a: &ClaimArgs) -> Result<String> {
     let who = worker_id(ctx, &a.worker)?;
     let path = key(ctx, &a.path)?;
     update(ctx, |c| {
@@ -38,8 +44,7 @@ pub fn release(ctx: &Ctx, a: &ClaimArgs) -> Result<()> {
         c.claims.remove(pos);
         Ok(())
     })?;
-    println!("{path} released");
-    Ok(())
+    Ok(format!("{path} released"))
 }
 
 /// `crewhall claims`: one line per claim.

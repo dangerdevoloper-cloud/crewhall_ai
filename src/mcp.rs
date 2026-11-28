@@ -5,9 +5,8 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, Write};
-use std::os::fd::AsFd;
 use std::path::Path;
 
 use crate::claims::{self, CONDUCTOR};
@@ -24,8 +23,8 @@ pub fn run() -> Result<()> {
         .ok()
         .filter(|w| !w.trim().is_empty())
         .unwrap_or_else(|| CONDUCTOR.to_string());
-    let mut out = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
-    stdout_to_stderr()?;
+    // Shared code called here returns its text instead of printing, so stdout carries only JSON-RPC replies.
+    let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -35,20 +34,6 @@ pub fn run() -> Result<()> {
             writeln!(out, "{reply}")?;
             out.flush()?;
         }
-    }
-    Ok(())
-}
-
-/// Point fd 1 at stderr, so a `println!` in shared code (e.g. `tasks::handover`) cannot corrupt the replies, which
-/// go to the copy of the real stdout that `run` keeps.
-fn stdout_to_stderr() -> Result<()> {
-    unsafe extern "C" {
-        fn dup2(old: i32, new: i32) -> i32;
-    }
-    std::io::stdout().flush()?;
-    // SAFETY: rebinds fd 1 to fd 2; both stay open for the life of the process and no Rust object owns fd 1.
-    if unsafe { dup2(2, 1) } < 0 {
-        return Err(std::io::Error::last_os_error()).context("moving stdout to stderr");
     }
     Ok(())
 }
@@ -230,7 +215,7 @@ fn tool(ctx: &Ctx, caller: &str, name: &str, args: &Value) -> Result<String> {
                 worker: me,
                 task: task.map(String::from),
             };
-            claims::release(ctx, &a)?;
+            claims::release_quiet(ctx, &a)?;
             format!("{path} released")
         }
         "inbox" => inbox::list_text(ctx, &me, args["unread_only"].as_bool().unwrap_or(false))?,
@@ -287,7 +272,7 @@ fn tool(ctx: &Ctx, caller: &str, name: &str, args: &Value) -> Result<String> {
                 shared: arg(args, "shared")?.into(),
                 screens: arg(args, "screens")?.into(),
             };
-            tasks::handover(ctx, &a)?;
+            tasks::handover_quiet(ctx, &a)?;
             format!("{} handed over at {}", a.task, a.sha)
         }
         other => bail!("no tool {other}"),
