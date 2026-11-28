@@ -176,6 +176,10 @@ html,body{margin:0;background:var(--canvas)}
 .perm .hint{flex-basis:100%;color:var(--error)}
 .wp .prompt{height:36px;background:var(--canvas)}
 .wp .sline{height:24px}
+/* The status line holds the design's whole row where the pane is wide (zoomed, or the wide last pane); a narrow
+   pane drops "since", which its worker card still shows. */
+.wp{container-type:inline-size}
+@container (max-width:560px){.wp .sline .since{display:none}}
 /* spawn panel and sessions */
 .spawn .field{margin-bottom:10px}
 .srow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}

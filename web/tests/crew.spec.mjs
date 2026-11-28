@@ -48,6 +48,9 @@ test('cards and panes show the model or "default", and the areas', async ({ page
   await expect(pane(page, 'Ava').locator('.sline')).toContainText('opus · high');
   await expect(pane(page, 'Ben').locator('.sline')).toContainText('default');
   await expect(pane(page, 'Ava').locator('.ttl')).toContainText('(src/launch.rs)');
+  await pane(page, 'Ava').getByRole('button', { name: 'Zoom Ava' }).click();
+  await expect(pane(page, 'Ava').locator('.sline .since').last()).toBeVisible();
+  await expect(pane(page, 'Ava').locator('.sline')).toContainText(/since \d\d:\d\d/);
 });
 
 test('elapsed time since the task started ticks every second', async ({ page }) => {
@@ -118,15 +121,19 @@ test('Spawn posts the form and the new worker appears', async ({ page, request }
   ]);
 });
 
-test('Launch for a worker without a session, Stop for one with', async ({ page, request }) => {
+test('Launch for a worker without a session, Stop for one with, and a refusal is shown', async ({ page, request }) => {
   await page.goto('/');
   const p = spawn(page);
   await expect(p.getByRole('button', { name: 'Launch Ava' })).toHaveCount(0);
-  await p.getByRole('button', { name: 'Stop Ava' }).click();
-  await expect(p.getByRole('button', { name: 'Launch Ava' })).toBeVisible();
-  await p.getByRole('button', { name: 'Launch Kate' }).click();
-  await expect(p.getByRole('button', { name: 'Stop Kate' })).toBeVisible();
   await expect(p.getByRole('button', { name: 'Stop Jack' })).toBeVisible();
+  await p.getByRole('button', { name: 'Stop Ava' }).click();
+  await p.getByRole('button', { name: 'Launch Ava' }).click();
+  await expect(p.getByRole('button', { name: 'Stop Ava' })).toBeVisible();
+  await expect(p.locator('.sess').filter({ hasText: 'Ava' })).toContainText('tmux crewhall:ava');
+  // launch::launch starts Claude Code sessions only; another CLI is refused with the server's message.
+  await p.getByRole('button', { name: 'Launch Kate' }).click();
+  await expect(page.locator('.toast')).toContainText('Kate runs gemini: start it with `crewhall run kate -- <command>`');
+  await expect(p.getByRole('button', { name: 'Launch Kate' })).toBeVisible();
   expect((await calls(request, '/api/stop')).map((c) => c.body)).toEqual([{ worker: 'ava' }]);
-  expect((await calls(request, '/api/launch')).map((c) => c.body)).toEqual([{ worker: 'kate' }]);
+  expect((await calls(request, '/api/launch')).map((c) => c.body)).toEqual([{ worker: 'ava' }, { worker: 'kate' }]);
 });

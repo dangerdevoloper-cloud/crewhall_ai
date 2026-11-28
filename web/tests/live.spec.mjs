@@ -29,6 +29,21 @@ test('every tab renders from the API without a script error', async ({ page, req
   expect(errors).toEqual([]);
 });
 
+test('the report carries the R14 worker fields, and a worker spawned from the page appears with Launch', async ({ page, request }) => {
+  const name = `Live${Date.now() % 1000000}`;
+  await page.goto('/');
+  const spawn = page.getByRole('region', { name: 'Spawn a worker' });
+  await spawn.getByLabel('Name').fill(name);
+  await spawn.getByRole('group', { name: 'CLI for the new worker' }).getByRole('button', { name: 'claude' }).click();
+  await spawn.getByRole('button', { name: new RegExp(`^\\+ Spawn ${name}`) }).click();
+  await expect(page.getByRole('region', { name: 'Workers' }).locator('.wcard').filter({ hasText: name })).toContainText('default');
+  await expect(spawn.getByRole('button', { name: `Launch ${name}` })).toBeVisible();
+  const report = await (await request.get('/api/report')).json();
+  const w = report.workers.find((x) => x.name === name);
+  for (const k of ['model', 'effort', 'areas', 'context_pct', 'session', 'task_started']) expect(w, `WorkerView.${k}`).toHaveProperty(k);
+  expect(w.session).toBeNull();
+});
+
 test('the mode switch round-trips through the server', async ({ page, request }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Conductor decides' }).click();

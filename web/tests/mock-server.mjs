@@ -262,7 +262,11 @@ const server = http.createServer(async (req, res) => {
       const w = S.crew.find((x) => x.id === b.worker);
       if (!w) return send(res, 400, { error: `no worker ${b.worker}` });
       const launch = p === '/api/launch';
-      if (launch === !!w.session) return send(res, 409, { error: `${w.name} ${launch ? 'already has' : 'has no'} session` });
+      // The refusals in launch::launch_with's order: the CLI, the open task, a session already running.
+      if (launch && w.cli !== 'claude') return send(res, 409, { error: `${w.name} runs ${w.cli}: start it with \`crewhall run ${w.id} -- <command>\`` });
+      const open = S.tasks.filter((t) => t.worker === w.id && (t.state === 'running' || t.state === 'sent_back'));
+      if (launch && open.length !== 1) return send(res, 409, { error: open.length ? `${w.name} has several open tasks (${open.map((t) => t.id).join(', ')}): pass --task` : `${w.name} has no open task: assign one first` });
+      if (launch === !!w.session) return send(res, 409, { error: `${w.name} ${launch ? 'already has a' : 'has no'} session` });
       Object.assign(w, launch ? { session: `crewhall:${w.id}`, state: 'idle' } : { session: null, state: 'stopped' });
       return send(res, 200, { ok: true });
     }
