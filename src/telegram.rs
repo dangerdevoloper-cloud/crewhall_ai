@@ -620,9 +620,13 @@ mod tests {
 
     /// The owner pressing an inline button.
     fn press(id: i64, data: &str) -> Value {
+        press_in(OWNER, id, data)
+    }
+
+    fn press_in(chat: i64, id: i64, data: &str) -> Value {
         json!({"update_id": id, "callback_query": {
-            "id": format!("cb{id}"), "from": {"id": OWNER}, "data": data,
-            "message": {"message_id": id, "chat": {"id": OWNER}}}})
+            "id": format!("cb{id}"), "from": {"id": chat}, "data": data,
+            "message": {"message_id": id, "chat": {"id": chat}}}})
     }
 
     fn add_task(ctx: &Ctx, id: &str, title: &str, state: TaskState) {
@@ -928,6 +932,32 @@ mod tests {
             t[2]
         );
         assert_eq!(report::load_settings(&e.ctx).unwrap().mode, Mode::Auto);
+    }
+
+    #[test]
+    fn done_button_settles_once_and_a_press_from_another_chat_does_nothing() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        let id = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
+        let done = format!("done:{id}");
+        let fake = Fake::start(json!([press_in(99, 1, &done), press(2, &done), press(3, &done)]), None);
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+
+        let told = messages_for(&e.ctx, "ava", true).unwrap();
+        assert_eq!(told.len(), 1, "one note, from the owner's first press only");
+        assert!(told[0].body.starts_with("The owner did it by hand: push to main"));
+        let t = texts(&fake);
+        assert_eq!(t.len(), 2, "{t:?}");
+        assert_eq!(t[0], "Recorded: you did it yourself. The worker was told.");
+        assert!(t[1].contains("already settled"), "{}", t[1]);
+        let answered = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m, _)| m == "answerCallbackQuery")
+            .count();
+        assert_eq!(answered, 2, "the other chat's press is not even answered");
     }
 
     #[test]
