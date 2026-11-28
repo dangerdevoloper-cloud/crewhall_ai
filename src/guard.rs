@@ -94,8 +94,17 @@ fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
         return Some(OwnerOnly::Delete);
     };
     for c in &cmds {
+        if c.redirects.iter().any(|(_, t)| names_credential(t)) {
+            return Some(OwnerOnly::Credentials);
+        }
         if let Some(k) = classify_words(&c.words, depth) {
             return Some(k);
+        }
+        // A SQL client reading a file: what it runs is unknown.
+        if c.redirects.iter().any(|(d, _)| *d == '<')
+            && c.words.iter().any(|w| SQL_CLIENTS.contains(&program(w).as_str()))
+        {
+            return Some(OwnerOnly::Delete);
         }
     }
     // A SQL client anywhere on the line: its SQL may come from an argument, a pipe or a heredoc.
@@ -122,6 +131,11 @@ fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
 /// The program name as written, without its directory, in lower case.
 fn program(word: &str) -> String {
     word.rsplit('/').next().unwrap_or(word).to_lowercase()
+}
+
+/// A program name that comes from a variable or a substitution: what runs is unknown.
+fn is_unknown_program(word: &str) -> bool {
+    program(word).contains(['$', MARK])
 }
 
 fn is_assignment(word: &str) -> bool {
@@ -204,6 +218,9 @@ fn classify_words(words: &[String], depth: usize) -> Option<OwnerOnly> {
     let start = words
         .iter()
         .position(|w| !is_assignment(w) && !KEYWORDS.contains(&w.as_str()))?;
+    if is_unknown_program(&words[start]) {
+        return Some(Delete);
+    }
     let prog = program(&words[start]);
     let args = &words[start + 1..];
     let has = |names: &[&str]| args.iter().any(|a| names.contains(&a.as_str()));
@@ -222,6 +239,9 @@ fn classify_words(words: &[String], depth: usize) -> Option<OwnerOnly> {
         {
             Some(Delete)
         }
+        "psql" if args.iter().any(|a| a.starts_with("-f") || a.starts_with("--file")) => Some(Delete),
+        "ssh" => classify_ssh(args, depth),
+        "kubectl" => classify_kubectl(args),
         "git" => classify_git(args),
         "docker" | "podman" => classify_docker(args),
         "docker-compose" | "podman-compose" => classify_compose(args),
@@ -242,7 +262,9 @@ fn classify_words(words: &[String], depth: usize) -> Option<OwnerOnly> {
 /// as the start of the command; a nested wrapper already tries every position after it.
 fn wrapped(args: &[String], depth: usize) -> Option<OwnerOnly> {
     for k in 0..args.len() {
-        if let Some(kind) = classify_words(&args[k..], depth + 1) {
+        // `sudo -u $USER ls`: a variable right after an option is that option's value, not the program.
+        let option_value = k > 0 && args[k - 1].starts_with('-') && is_unknown_program(&args[k]);
+        if !option_value && let Some(kind) = classify_words(&args[k..], depth + 1) {
             return Some(kind);
         }
         if WRAPPERS.contains(&program(&args[k]).as_str()) {
@@ -271,6 +293,47 @@ fn classify_find(args: &[String], depth: usize) -> Option<OwnerOnly> {
     None
 }
 
+/// `ssh [options] host [command…]`: the remote command is judged like a local one.
+fn classify_ssh(args: &[String], depth: usize) -> Option<OwnerOnly> {
+    let with_value = [
+        "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R",
+        "-S", "-W", "-w",
+    ];
+    let host = sub_index(args, &with_value);
+    let remote = args.get(host + 1..).unwrap_or(&[]);
+    if remote.is_empty() {
+        return None;
+    }
+    classify_at(&remote.join(" "), depth + 1)
+}
+
+fn classify_kubectl(args: &[String]) -> Option<OwnerOnly> {
+    use OwnerOnly::*;
+    let with_value = [
+        "-n",
+        "--namespace",
+        "--context",
+        "--kubeconfig",
+        "--cluster",
+        "--user",
+        "-s",
+        "--server",
+    ];
+    let j = sub_index(args, &with_value);
+    let rest = args.get(j + 1..).unwrap_or(&[]);
+    let to_zero = rest
+        .iter()
+        .enumerate()
+        .any(|(k, a)| a == "--replicas=0" || (a == "--replicas" && word_at(rest, k + 1) == "0"));
+    match word_at(args, j) {
+        "delete" => Some(Delete),
+        "drain" => Some(Restart),
+        "rollout" if word_at(rest, sub_index(rest, &[])) == "restart" => Some(Restart),
+        "scale" if to_zero => Some(Restart),
+        _ => None,
+    }
+}
+
 fn classify_git(args: &[String]) -> Option<OwnerOnly> {
     use OwnerOnly::*;
     let j = sub_index(args, &["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);
@@ -296,6 +359,9 @@ fn classify_git(args: &[String]) -> Option<OwnerOnly> {
     match sub {
         "clean" if !rest.iter().any(|a| a == "--dry-run" || short_has(a, &['n'])) => Some(Delete),
         "rm" => Some(Delete),
+        // Both overwrite uncommitted changes in the working tree; `restore --staged` alone only unstages.
+        "checkout" if has(&["--", "."]) => Some(Delete),
+        "restore" if !staged_only(rest) => Some(Delete),
         "stash" if matches!(first, "drop" | "clear") => Some(Delete),
         "worktree" if first == "remove" => Some(Delete),
         "branch" | "tag" if has(&["--delete"]) || rest.iter().any(|a| short_has(a, &['d', 'D'])) => {
@@ -309,6 +375,12 @@ fn classify_git(args: &[String]) -> Option<OwnerOnly> {
         s if s.starts_with("credential") => Some(Credentials),
         _ => None,
     }
+}
+
+fn staged_only(rest: &[String]) -> bool {
+    let staged = rest.iter().any(|a| a == "--staged" || short_has(a, &['S']));
+    let worktree = rest.iter().any(|a| a == "--worktree" || short_has(a, &['W']));
+    staged && !worktree
 }
 
 fn classify_docker(args: &[String]) -> Option<OwnerOnly> {
@@ -354,13 +426,119 @@ fn classify_compose(args: &[String]) -> Option<OwnerOnly> {
     }
 }
 
+// ---------- files a command writes ----------
+
+/// A file a shell command writes. When `path` turns out to be a directory, the file is `path/<name>`
+/// (as in `cp src/a.rs dir`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub path: String,
+    pub name: Option<String>,
+}
+
+/// The files a command line writes: `>` and `>>` targets, `tee` files, `sed -i` files, `cp` and `mv` destinations
+/// and `touch` files. Targets built from variables or globs, and `/dev/…`, are left out (they cannot be named).
+pub fn write_targets(cmd: &str) -> Vec<Written> {
+    let Some(cmds) = lex(cmd, 0) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for c in &cmds {
+        out.extend(c.redirects.iter().filter(|(d, _)| *d == '>').map(|(_, t)| plain(t)));
+        let Some(start) = c
+            .words
+            .iter()
+            .position(|w| !is_assignment(w) && !KEYWORDS.contains(&w.as_str()))
+        else {
+            continue;
+        };
+        let args = &c.words[start + 1..];
+        match program(&c.words[start]).as_str() {
+            "tee" => out.extend(operands(args, &[]).into_iter().map(plain)),
+            "touch" => out.extend(operands(args, &["-d", "-r", "-t"]).into_iter().map(plain)),
+            "sed" if args.iter().any(|a| a.starts_with("--in-place") || short_has(a, &['i'])) => {
+                let by_option = args.iter().any(|a| {
+                    matches!(a.as_str(), "-e" | "-f") || a.starts_with("--expression") || a.starts_with("--file")
+                });
+                let files = operands(args, &["-e", "-f", "-l"]);
+                let skip = usize::from(!by_option);
+                out.extend(files.into_iter().skip(skip).map(plain));
+            }
+            "cp" | "mv" => out.extend(copy_targets(args)),
+            _ => {}
+        }
+    }
+    out.retain(|w| {
+        !w.path.is_empty() && !w.path.contains(['$', MARK, '*', '?', '[', '~']) && !w.path.starts_with("/dev/")
+    });
+    out
+}
+
+fn plain(path: &str) -> Written {
+    Written {
+        path: path.to_string(),
+        name: None,
+    }
+}
+
+/// The arguments that are not options; options in `with_value` take the next argument.
+fn operands<'a>(args: &'a [String], with_value: &[&str]) -> Vec<&'a str> {
+    let mut out = vec![];
+    let mut options = true;
+    let mut j = 0;
+    while j < args.len() {
+        let a = args[j].as_str();
+        if options && a == "--" {
+            options = false;
+        } else if options && a.starts_with('-') && a != "-" {
+            if with_value.contains(&a) {
+                j += 1;
+            }
+        } else if a != "-" {
+            out.push(a);
+        }
+        j += 1;
+    }
+    out
+}
+
+fn base_name(path: &str) -> &str {
+    let p = path.trim_end_matches('/');
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+/// Where `cp` and `mv` write: the last operand, or `<dir>/<name>` for each source when the target is a directory.
+fn copy_targets(args: &[String]) -> Vec<Written> {
+    let into = |dir: &str, src: &str| plain(&format!("{}/{}", dir.trim_end_matches('/'), base_name(src)));
+    let ops = operands(args, &["-t", "--target-directory", "-S", "--suffix"]);
+    let dir = args
+        .iter()
+        .position(|a| a == "-t" || a == "--target-directory")
+        .and_then(|k| args.get(k + 1))
+        .map(String::as_str)
+        .or_else(|| args.iter().find_map(|a| a.strip_prefix("--target-directory=")));
+    if let Some(dir) = dir {
+        return ops.iter().map(|s| into(dir, s)).collect();
+    }
+    match ops.split_last() {
+        Some((dest, [src])) if !dest.ends_with('/') => vec![Written {
+            path: dest.to_string(),
+            name: Some(base_name(src).to_string()),
+        }],
+        Some((dest, srcs)) => srcs.iter().map(|s| into(dest, s)).collect(),
+        None => vec![],
+    }
+}
+
 // ---------- the shell lexer ----------
 
-/// One simple command: its words with quotes removed, and the heredoc bodies fed to it.
+/// One simple command: its words with quotes removed, the heredoc bodies fed to it, and its redirections as
+/// (`<` or `>`, target).
 #[derive(Debug, Default)]
 struct Simple {
     words: Vec<String>,
     heredocs: Vec<String>,
+    redirects: Vec<(char, String)>,
 }
 
 /// Split a command line into simple commands. `None` when it nests deeper than `MAX_DEPTH`.
@@ -371,6 +549,7 @@ fn lex(cmd: &str, depth: usize) -> Option<Vec<Simple>> {
         out: vec![],
         too_deep: false,
         herestring: false,
+        redirect: None,
     };
     lx.list(false, depth);
     if lx.too_deep {
@@ -392,6 +571,8 @@ struct Lexer {
     too_deep: bool,
     /// Set after `<<<`: the next word is stdin data, kept with the heredocs.
     herestring: bool,
+    /// Set after `<`, `>` (direction) and whether it was `<&` / `>&`: the next word is the redirection target.
+    redirect: Option<(char, bool)>,
 }
 
 impl Lexer {
@@ -400,6 +581,7 @@ impl Lexer {
     }
 
     fn new_cmd(&mut self) -> usize {
+        self.redirect = None;
         self.out.push(Simple::default());
         self.out.len() - 1
     }
@@ -408,6 +590,11 @@ impl Lexer {
         if let Some(w) = word.take() {
             if std::mem::take(&mut self.herestring) {
                 self.out[cur].heredocs.push(w);
+            } else if let Some((dir, dup)) = self.redirect.take() {
+                // `2>&1`, `>&-`: a file descriptor, not a file.
+                if !(dup && (w == "-" || w.chars().all(|c| c.is_ascii_digit()))) {
+                    self.out[cur].redirects.push((dir, w));
+                }
             } else {
                 self.out[cur].words.push(w);
             }
@@ -422,6 +609,7 @@ impl Lexer {
             return;
         }
         let outer_herestring = std::mem::take(&mut self.herestring);
+        let outer_redirect = self.redirect.take();
         let mut cur = self.new_cmd();
         let mut word: Option<String> = None;
         // Heredocs opened on this line: (delimiter, owning command); bodies start after the newline.
@@ -445,6 +633,7 @@ impl Lexer {
                 '&' if self.peek(1) == Some('>') => {
                     self.i += 2;
                     self.end_word(cur, &mut word);
+                    self.redirect = Some(('>', false));
                 }
                 ';' | '&' | '|' => {
                     self.i += 1;
@@ -462,6 +651,7 @@ impl Lexer {
                     self.end_word(cur, &mut word);
                     if level == 0 && sub {
                         self.herestring = outer_herestring;
+                        self.redirect = outer_redirect;
                         return;
                     }
                     level = level.saturating_sub(1);
@@ -533,10 +723,19 @@ impl Lexer {
                 }
                 '<' | '>' => {
                     self.i += 1;
-                    if self.peek(0) == Some('&') {
-                        self.i += 1;
+                    // `2>`: digits right before the operator name a file descriptor, not a word.
+                    if word
+                        .as_deref()
+                        .is_some_and(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        word = None;
                     }
                     self.end_word(cur, &mut word);
+                    let dup = self.peek(0) == Some('&');
+                    if dup || (c == '>' && self.peek(0) == Some('|')) {
+                        self.i += 1;
+                    }
+                    self.redirect = Some((c, dup));
                 }
                 _ => {
                     self.i += 1;
@@ -546,6 +745,7 @@ impl Lexer {
         }
         self.end_word(cur, &mut word);
         self.herestring = outer_herestring;
+        self.redirect = outer_redirect;
     }
 
     fn double_quoted(&mut self, w: &mut String, depth: usize) {
@@ -934,6 +1134,161 @@ mod tests {
         ] {
             assert_eq!(classify_path(p), None, "{p:?}");
         }
+    }
+
+    #[test]
+    fn discarding_uncommitted_work_is_delete() {
+        check(
+            Delete,
+            &[
+                "git checkout -- src/a.rs",
+                "git checkout HEAD -- src/a.rs",
+                "git checkout .",
+                "git restore src/a.rs",
+                "git restore .",
+                "git restore --staged --worktree src/a.rs",
+                "git restore -S -W src/a.rs",
+                "git stash clear",
+                "git clean -f",
+            ],
+        );
+        for c in [
+            "git restore --staged src/a.rs",
+            "git restore -S src/a.rs",
+            "git checkout main",
+            "git checkout -b feat/x",
+            "git commit --amend",
+            "git commit --amend --no-edit",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn kubectl_deletes_and_restarts_are_owner_only() {
+        check(
+            Delete,
+            &["kubectl delete pod web", "kubectl -n prod delete deployment api"],
+        );
+        check(
+            Restart,
+            &[
+                "kubectl rollout restart deployment/api",
+                "kubectl scale deployment api --replicas=0",
+                "kubectl scale --replicas 0 deployment/api",
+                "kubectl drain node-1",
+                "kubectl --context prod drain node-1",
+            ],
+        );
+        for c in [
+            "kubectl get pods",
+            "kubectl scale deployment api --replicas=3",
+            "kubectl rollout status deployment/api",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn a_remote_command_over_ssh_is_judged() {
+        check(
+            Delete,
+            &[
+                "ssh prod \"rm -rf /var/data\"",
+                "ssh -p 2222 deploy@prod 'cd /srv && rm -rf old'",
+                "ssh prod rm -rf x",
+            ],
+        );
+        check(Restart, &["ssh -o BatchMode=yes prod 'sudo systemctl restart nginx'"]);
+        assert_eq!(classify_command("ssh prod 'ls -la'"), None);
+        assert_eq!(classify_command("ssh prod"), None);
+    }
+
+    #[test]
+    fn sql_from_a_file_is_unknown_and_blocked() {
+        check(
+            Delete,
+            &[
+                "psql -f migrate.sql",
+                "psql mydb --file=migrate.sql",
+                "psql -d mydb -f migrate.sql",
+                "mysql app < dump.sql",
+                "mysql -u root app <dump.sql",
+                "sqlite3 app.db < schema.sql",
+                "sudo -u postgres psql < x.sql",
+            ],
+        );
+        assert_eq!(classify_command("psql -c 'select 1' > out.txt"), None);
+    }
+
+    #[test]
+    fn a_program_named_by_a_variable_or_substitution_is_blocked() {
+        check(
+            Delete,
+            &[
+                "$CMD -rf x",
+                "${TOOL} x",
+                "$(echo rm) -rf x",
+                "`echo rm` x",
+                "ls && $CMD",
+                "sudo $CMD x",
+                "timeout 10 $CMD",
+            ],
+        );
+        for c in [
+            "FOO=$(date) cargo test",
+            "echo $HOME",
+            "rm_count=$(ls | wc -l)",
+            "$HOME/.cargo/bin/cargo test",
+            "sudo -u $USER ls",
+            "cargo test -- $FILTER",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
+    }
+
+    fn file(path: &str) -> Written {
+        Written {
+            path: path.into(),
+            name: None,
+        }
+    }
+
+    #[test]
+    fn write_targets_are_found() {
+        let t = |c: &str| write_targets(c);
+        assert_eq!(t("echo x > a.txt"), vec![file("a.txt")]);
+        assert_eq!(t("echo x >> logs/a.log 2>&1"), vec![file("logs/a.log")]);
+        assert_eq!(t("cargo test 2>err.txt >/dev/null"), vec![file("err.txt")]);
+        assert_eq!(t("make &> build.log"), vec![file("build.log")]);
+        assert_eq!(t("echo x >| a.txt"), vec![file("a.txt")]);
+        assert_eq!(t("echo x | tee -a a.txt b.txt"), vec![file("a.txt"), file("b.txt")]);
+        assert_eq!(
+            t("sed -i 's/a/b/' src/a.rs src/b.rs"),
+            vec![file("src/a.rs"), file("src/b.rs")]
+        );
+        assert_eq!(t("sed -i.bak -e 's/a/b/' src/a.rs"), vec![file("src/a.rs")]);
+        assert_eq!(t("sed -ne 's/a/b/p' src/a.rs"), vec![]);
+        assert_eq!(t("touch -d yesterday a.txt b.txt"), vec![file("a.txt"), file("b.txt")]);
+        assert_eq!(
+            t("cp src/a.rs src/b.rs"),
+            vec![Written {
+                path: "src/b.rs".into(),
+                name: Some("a.rs".into())
+            }]
+        );
+        assert_eq!(t("mv -f a.rs b.rs src/"), vec![file("src/a.rs"), file("src/b.rs")]);
+        assert_eq!(t("cp -t src x/a.rs"), vec![file("src/a.rs")]);
+        assert_eq!(t("cat a.txt | grep x > $OUT"), vec![]);
+        assert_eq!(t("cat < in.txt"), vec![]);
+        assert_eq!(t("cargo test"), vec![]);
+        assert_eq!(t("echo 2 > a.txt"), vec![file("a.txt")]);
+    }
+
+    #[test]
+    fn redirections_still_reveal_credentials() {
+        check(Credentials, &["cat < .env", "echo x 2>.env"]);
+        assert_eq!(classify_command("echo x > notes.txt"), None);
     }
 
     #[test]

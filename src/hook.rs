@@ -1,15 +1,29 @@
-//! `crewhall hook <event>`: Claude Code hooks call this with the event JSON on stdin. Owner: Ava.
+//! `crewhall hook <event>`: Claude Code hooks call this with the event JSON on stdin. Owners: Ava (R1), Hank (R12).
 
 use anyhow::Result;
+use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use crate::claims::{self, CONDUCTOR};
 use crate::cli::HookArgs;
 use crate::ctx::Ctx;
-use crate::model::RunState;
-use crate::{core, guard};
+use crate::guard::OwnerOnly;
+use crate::model::{Message, MessageKind, Mode, RunState, Task, TaskState};
+use crate::{core, guard, guards, report, store};
+
+/// What PreCompact prints: the summary keeps the project and drops the rest (D5).
+const PRE_COMPACT: &str = "When summarising, keep: task ids and states, decisions and their ids, files changed, open \
+                           questions and the next step. Drop talk that is not about this project; it is not in crew/ \
+                           and need not be kept.\n";
+/// What PermissionRequest prints in "conductor decides" mode (phase 0, 1.6).
+const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
+/// How much of crew/now.md a starting conductor reads.
+const NOW_CHARS: usize = 4000;
+/// How many unread messages a starting worker sees by their first line.
+const UNREAD_LINES: usize = 10;
 
 /// The fields Crewhall reads from a hook event; unknown fields are ignored.
 #[derive(Debug, Default, Deserialize)]
@@ -24,6 +38,10 @@ pub struct HookInput {
     pub tool_name: Option<String>,
     #[serde(default)]
     pub tool_input: serde_json::Value,
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub notification_type: Option<String>,
 }
 
 /// What the hook prints and the exit code it returns.
@@ -83,66 +101,313 @@ fn resolve(input: &HookInput) -> Option<Ctx> {
 }
 
 fn decide(input: &HookInput, worker: &str, ctx: Option<&Ctx>) -> Outcome {
+    decide_at(input, worker, ctx, Local::now())
+}
+
+/// `decide` at a given time, so the once-only rules and the day of the usage file are testable.
+fn decide_at(input: &HookInput, worker: &str, ctx: Option<&Ctx>, at: DateTime<Local>) -> Outcome {
     let Some(ctx) = ctx else {
         return Outcome::default();
     };
+    let mut out = Outcome::default();
     let state = match input.hook_event_name.as_str() {
-        "PreToolUse" => return pre_tool_use(input, worker, ctx),
-        "UserPromptSubmit" => RunState::Busy,
-        "Stop" | "SessionStart" => RunState::Idle,
-        "Notification" => RunState::Waiting,
+        "PreToolUse" => return pre_tool_use(input, worker, ctx, at),
+        "UserPromptSubmit" => {
+            if over_budget(input, worker, ctx, at, &mut out) {
+                return out;
+            }
+            RunState::Busy
+        }
+        "Stop" => {
+            stop(input, worker, ctx, at, &mut out);
+            RunState::Idle
+        }
+        "SessionStart" => {
+            // The same memory on startup, resume and after compaction (D5).
+            out.stdout = memory(ctx, worker, &mut out);
+            RunState::Idle
+        }
+        // A missing type is R1's case (every notification meant a prompt); an idle reminder is not waiting.
+        "Notification" if matches!(input.notification_type.as_deref(), None | Some("permission_prompt")) => {
+            RunState::Waiting
+        }
+        "PermissionRequest" => {
+            let mode = report::load_settings(ctx).map(|s| s.mode).unwrap_or_else(|e| {
+                warn(&mut out, format!("cannot read the mode, asking: {e:#}"));
+                Mode::Ask
+            });
+            // Owner-only requests never get here: PreToolUse blocked them (D2, D3).
+            if mode == Mode::Auto {
+                out.stdout = format!("{ALLOW}\n");
+                return out;
+            }
+            RunState::Waiting
+        }
+        "PreCompact" => {
+            out.stdout = PRE_COMPACT.to_string();
+            return out;
+        }
         "SessionEnd" => RunState::Stopped,
         _ => return Outcome::default(),
     };
-    let mut out = Outcome::default();
     set_state(ctx, worker, state, input, &mut out);
-    if input.hook_event_name == "SessionStart" {
-        out.stdout = start_line(ctx, worker, &mut out);
-    }
     out
 }
 
-fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx) -> Outcome {
+fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>) -> Outcome {
+    let mut out = Outcome::default();
+    if over_budget(input, worker, ctx, at, &mut out) {
+        return out;
+    }
+    if let Some((kind, what)) = owner_only(input) {
+        tell_owner(ctx, worker, &what, kind, at, &mut out);
+        return block(
+            out,
+            format!(
+                "Crewhall: {} is owner-only (D3). The owner has it as an item; carry on without it.",
+                kind.describe()
+            ),
+        );
+    }
     let tool = input.tool_name.as_deref().unwrap_or("");
     let field = |k: &str| input.tool_input.get(k).and_then(|v| v.as_str());
-    let path = field("file_path").or_else(|| field("notebook_path"));
-    let hit = match tool {
-        "Bash" => field("command").and_then(guard::classify_command),
-        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => path.and_then(guard::classify_path),
-        _ => None,
-    };
-    if let Some(kind) = hit {
-        return block(format!(
-            "Crewhall: {} is owner-only (D3). Ask the owner instead.",
-            kind.describe()
-        ));
-    }
-    let mut out = Outcome::default();
-    if worker != CONDUCTOR
-        && matches!(tool, "Edit" | "Write" | "MultiEdit")
-        && let Some(p) = path
-    {
-        match claims::ensure(ctx, p, worker, None) {
-            Ok(Ok(())) => {}
-            Ok(Err(held)) => {
-                return block(format!(
-                    "Crewhall: {} (D6). Ask the conductor before editing it.",
-                    claims::held_by(&held)
-                ));
+    if worker != CONDUCTOR {
+        let targets: Vec<String> = match tool {
+            "Edit" | "Write" | "MultiEdit" => field("file_path").map(String::from).into_iter().collect(),
+            "Bash" => field("command").map_or_else(Vec::new, |c| bash_targets(ctx, input, c)),
+            _ => vec![],
+        };
+        for p in targets {
+            match claims::ensure(ctx, &p, worker, None) {
+                Ok(Ok(())) => {}
+                Ok(Err(held)) => {
+                    return block(
+                        out,
+                        format!(
+                            "Crewhall: {} (D6). Ask the conductor before editing it.",
+                            claims::held_by(&held)
+                        ),
+                    );
+                }
+                Err(e) => warn(&mut out, format!("cannot check the claim on {p}: {e:#}")),
             }
-            Err(e) => warn(&mut out, format!("cannot check the claim on {p}: {e:#}")),
         }
     }
     set_state(ctx, worker, RunState::Busy, input, &mut out);
     out
 }
 
-fn block(message: String) -> Outcome {
-    Outcome {
-        code: 2,
-        stdout: String::new(),
-        stderr: message + "\n",
+/// The owner-only kind of a tool call and the command or path that makes it so.
+fn owner_only(input: &HookInput) -> Option<(OwnerOnly, String)> {
+    let field = |k: &str| input.tool_input.get(k).and_then(|v| v.as_str());
+    let keys: &[&str] = match input.tool_name.as_deref().unwrap_or("") {
+        "Bash" => {
+            let c = field("command")?;
+            return guard::classify_command(c).map(|k| (k, c.to_string()));
+        }
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => &["file_path", "notebook_path"],
+        "Grep" => &["path", "glob"],
+        "Glob" => &["path", "pattern"],
+        _ => return None,
+    };
+    keys.iter()
+        .filter_map(|k| field(k))
+        .find_map(|p| guard::classify_path(p).map(|k| (k, p.to_string())))
+}
+
+/// A blocked owner-only request becomes an item for the owner (D3), once per identical request per 10 minutes.
+fn tell_owner(ctx: &Ctx, worker: &str, what: &str, kind: OwnerOnly, at: DateTime<Local>, out: &mut Outcome) {
+    let body = format!("{what} · {}", kind.describe());
+    let key = format!("owner-only {worker} {body}");
+    if first_time(ctx, &key, at, Some(TimeDelta::minutes(10)), out) {
+        let task = open_task(ctx, worker, out).map(|t| t.id);
+        send(
+            ctx,
+            message(worker, "owner", MessageKind::OwnerOnly, task, body, at),
+            out,
+        );
     }
+}
+
+/// A worker at its budget is paused: the prompt or tool call is blocked, and the owner told once a day (D14.3).
+fn over_budget(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>, out: &mut Outcome) -> bool {
+    if worker == CONDUCTOR {
+        return false;
+    }
+    let today = guards::day(at);
+    let reason = match guards::budget_reason_on(ctx, worker, &today) {
+        Ok(Some(r)) => r,
+        Ok(None) => return false,
+        Err(e) => {
+            warn(out, format!("cannot check the budget: {e:#}"));
+            return false;
+        }
+    };
+    if first_time(ctx, &format!("budget {worker} {today}"), at, None, out) {
+        let task = open_task(ctx, worker, out).map(|t| t.id);
+        send(
+            ctx,
+            message(worker, "owner", MessageKind::Alert, task, reason.clone(), at),
+            out,
+        );
+    }
+    set_state(ctx, worker, RunState::Limit, input, out);
+    out.code = 2;
+    out.stderr.push_str(&format!("Crewhall: {reason}\n"));
+    true
+}
+
+/// Count the turn's tokens; a worker near a full context is flagged to the conductor once per session (D14.4).
+fn stop(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>, out: &mut Outcome) {
+    let Some(transcript) = input.transcript_path.as_deref().filter(|t| !t.is_empty()) else {
+        return;
+    };
+    let today = guards::day(at);
+    if let Err(e) = guards::record_usage_on(ctx, worker, Path::new(transcript), &today) {
+        warn(out, format!("cannot count the usage: {e:#}"));
+        return;
+    }
+    if worker == CONDUCTOR {
+        return;
+    }
+    let pct = match guards::context_pct_on(ctx, worker, &today) {
+        Ok(Some(p)) => p,
+        Ok(None) => return,
+        Err(e) => return warn(out, format!("cannot read the context size: {e:#}")),
+    };
+    let limit = match report::load_settings(ctx) {
+        Ok(s) => s.context_refresh_pct,
+        Err(e) => return warn(out, format!("cannot read the settings: {e:#}")),
+    };
+    let session = input.session_id.as_deref().unwrap_or("");
+    if pct >= limit && first_time(ctx, &format!("context {worker} {session}"), at, None, out) {
+        let body = format!(
+            "{worker} is at {pct}% context: ask for a short note, then relaunch fresh from the brief and the note."
+        );
+        let task = open_task(ctx, worker, out).map(|t| t.id);
+        send(ctx, message(worker, CONDUCTOR, MessageKind::Alert, task, body, at), out);
+    }
+}
+
+/// The files a worker's shell command writes, as absolute paths inside this repository's worktrees.
+fn bash_targets(ctx: &Ctx, input: &HookInput, command: &str) -> Vec<String> {
+    let base = input
+        .cwd
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| ctx.root.clone(), PathBuf::from);
+    let worktrees = ctx.worktrees_dir();
+    guard::write_targets(command)
+        .into_iter()
+        .filter_map(|w| {
+            let mut p = lexical(&base.join(&w.path));
+            if let Some(name) = &w.name
+                && p.is_dir()
+            {
+                p.push(name);
+            }
+            (p.starts_with(&ctx.root) || p.starts_with(&worktrees)).then(|| p.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// Remove `.` and `..` without touching the disk (the same rule as the claim keys).
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// True the first time `key` is seen, and again once `window` has passed (never again when it is none). Keys are
+/// kept two days, so a per-day or per-session key needs no window. When the record cannot be read it says true:
+/// a repeated item is better than a lost one.
+fn first_time(ctx: &Ctx, key: &str, at: DateTime<Local>, window: Option<TimeDelta>, out: &mut Outcome) -> bool {
+    let path = ctx.run_dir().join("hook-sent.json");
+    let fresh = store::with_lock(&ctx.locks_dir().join("hook-sent.lock"), || {
+        let mut sent: BTreeMap<String, String> = store::read_json(&path)?;
+        let age = |t: &String| {
+            DateTime::parse_from_rfc3339(t)
+                .ok()
+                .map(|t| at.signed_duration_since(t))
+        };
+        sent.retain(|_, t| age(t).is_some_and(|d| d < TimeDelta::days(2)));
+        if let Some(a) = sent.get(key).and_then(age)
+            && window.is_none_or(|w| a < w)
+        {
+            return Ok(false);
+        }
+        sent.insert(key.to_string(), stamp(at));
+        store::write_json(&path, &sent)?;
+        Ok(true)
+    });
+    fresh.unwrap_or_else(|e| {
+        warn(out, format!("cannot read what was already sent: {e:#}"));
+        true
+    })
+}
+
+fn stamp(at: DateTime<Local>) -> String {
+    at.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn message(
+    from: &str,
+    to: &str,
+    kind: MessageKind,
+    task: Option<String>,
+    body: String,
+    at: DateTime<Local>,
+) -> Message {
+    Message {
+        id: String::new(),
+        from: from.to_string(),
+        to: to.to_string(),
+        kind,
+        task,
+        body,
+        handover: None,
+        created: stamp(at),
+        read_by: vec![],
+    }
+}
+
+fn send(ctx: &Ctx, msg: Message, out: &mut Outcome) {
+    if let Err(e) = core::post(ctx, msg) {
+        warn(out, format!("cannot post to the inbox: {e:#}"));
+    }
+}
+
+/// The worker's task that is being worked on (running or sent back), the latest if several.
+fn open_task(ctx: &Ctx, worker: &str, out: &mut Outcome) -> Option<Task> {
+    if worker == CONDUCTOR {
+        return None;
+    }
+    match core::load_tasks(ctx) {
+        Ok(t) => t
+            .tasks
+            .into_iter()
+            .filter(|t| t.worker == worker && matches!(t.state, TaskState::Running | TaskState::SentBack))
+            .max_by(|a, b| a.updated.cmp(&b.updated)),
+        Err(e) => {
+            warn(out, format!("cannot read the tasks: {e:#}"));
+            None
+        }
+    }
+}
+
+fn block(mut out: Outcome, message: String) -> Outcome {
+    out.code = 2;
+    out.stderr.push_str(&message);
+    out.stderr.push('\n');
+    out
 }
 
 fn warn(out: &mut Outcome, message: String) {
@@ -156,20 +421,56 @@ fn set_state(ctx: &Ctx, worker: &str, state: RunState, input: &HookInput, out: &
     }
 }
 
-/// The one line a new session reads first.
-fn start_line(ctx: &Ctx, worker: &str, out: &mut Outcome) -> String {
-    let unread = core::messages_for(ctx, worker, true)
-        .map(|m| m.len())
-        .unwrap_or_else(|e| {
-            warn(out, format!("cannot read the inbox: {e:#}"));
-            0
-        });
-    let mut line =
-        format!("Crewhall: {unread} unread messages for {worker} (crewhall inbox list --for {worker} --unread).");
+/// What a session reads at start and after compaction (D5). The conductor: the mode, the unread count and the start
+/// of crew/now.md. A worker: its open task and brief, and its unread messages by their first line.
+fn memory(ctx: &Ctx, worker: &str, out: &mut Outcome) -> String {
+    let unread = core::messages_for(ctx, worker, true).unwrap_or_else(|e| {
+        warn(out, format!("cannot read the inbox: {e:#}"));
+        vec![]
+    });
+    let count = format!(
+        "{} unread messages (crewhall inbox list --for {worker} --unread)",
+        unread.len()
+    );
     if worker == CONDUCTOR {
-        line.push_str(" Read crew/now.md first.");
+        let mode = match report::load_settings(ctx).map(|s| s.mode) {
+            Ok(Mode::Auto) => {
+                "auto (you decide permissions, hand-over reviews, gates and merges and log each one; \
+                               owner-only requests stay the owner's)"
+            }
+            Ok(Mode::Ask) => "ask (the owner decides permissions, hand-over reviews, gates and merges)",
+            Err(e) => {
+                warn(out, format!("cannot read the mode: {e:#}"));
+                "unknown (crew/settings.toml cannot be read)"
+            }
+        };
+        let now = std::fs::read_to_string(ctx.crew.join("now.md"))
+            .map(|t| t.chars().take(NOW_CHARS).collect::<String>())
+            .unwrap_or_else(|_| "(none yet)".to_string());
+        return format!(
+            "Crewhall: you are the conductor. Mode: {mode}.\nCrewhall: {count}.\nRead crew/decisions.md before \
+             deciding.\n\ncrew/now.md:\n{now}\n"
+        );
     }
-    line + "\n"
+    let mut text = match open_task(ctx, worker, out) {
+        Some(t) => format!(
+            "Crewhall: you are {worker}. Your task: {} {} ({}), brief {}, branch {}.\n",
+            t.id,
+            t.title,
+            report::task_state_name(t.state),
+            t.brief,
+            t.branch
+        ),
+        None => format!("Crewhall: you are {worker}; no open task.\n"),
+    };
+    text += &format!("Crewhall: {count}{}\n", if unread.is_empty() { "." } else { ":" });
+    for m in unread.iter().take(UNREAD_LINES) {
+        text += &format!("- {} from {}: {}\n", m.id, m.from, m.body.lines().next().unwrap_or(""));
+    }
+    if unread.len() > UNREAD_LINES {
+        text += &format!("- and {} more\n", unread.len() - UNREAD_LINES);
+    }
+    text
 }
 
 #[cfg(test)]
@@ -186,6 +487,7 @@ mod tests {
             cwd: Some(ctx.root.to_string_lossy().into_owned()),
             tool_name: tool.map(String::from),
             tool_input,
+            ..Default::default()
         }
     }
 
@@ -310,13 +612,12 @@ mod tests {
             .unwrap();
         }
         let start = input("SessionStart", None, serde_json::Value::Null, &e.ctx);
+        // R12 replaced R1's one line with the memory (brief R12: SessionStart prints it).
         let w = decide(&start, "ava", Some(&e.ctx)).stdout;
-        assert_eq!(w.lines().count(), 1);
         assert!(w.contains("2 unread"), "{w}");
         assert!(!w.contains("now.md"));
         let c = decide(&start, "conductor", Some(&e.ctx)).stdout;
-        assert_eq!(c.lines().count(), 1);
-        assert!(c.contains("2 unread") && c.contains("Read crew/now.md first."), "{c}");
+        assert!(c.contains("2 unread") && c.contains("crew/now.md"), "{c}");
     }
 
     #[test]
@@ -341,8 +642,9 @@ mod tests {
     #[test]
     fn unknown_events_and_tools_pass() {
         let e = env();
+        // R12 gave PreCompact its own output, so the unknown event here is now a made-up name.
         let out = decide(
-            &input("PreCompact", None, serde_json::Value::Null, &e.ctx),
+            &input("NoSuchEvent", None, serde_json::Value::Null, &e.ctx),
             "ava",
             Some(&e.ctx),
         );
@@ -351,6 +653,324 @@ mod tests {
         assert_eq!(decide(&i, "ava", Some(&e.ctx)).code, 0);
         let i = input("PreToolUse", Some("Bash"), serde_json::json!({}), &e.ctx);
         assert_eq!(decide(&i, "ava", Some(&e.ctx)).code, 0);
+    }
+
+    // ---------- R12 ----------
+
+    use chrono::TimeZone;
+
+    fn at(day: u32, h: u32, m: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 11, day, h, m, 0).unwrap()
+    }
+
+    fn sent(ctx: &Ctx, to: &str, kind: MessageKind) -> Vec<Message> {
+        crate::core::messages_for(ctx, to, false)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == kind)
+            .collect()
+    }
+
+    fn bash(ctx: &Ctx, cmd: &str) -> HookInput {
+        input("PreToolUse", Some("Bash"), serde_json::json!({ "command": cmd }), ctx)
+    }
+
+    #[test]
+    fn a_worker_over_its_budget_is_paused_and_the_owner_told_once_a_day() {
+        let e = env();
+        std::fs::write(e.ctx.crew.join("settings.toml"), "worker_token_budget = 100\n").unwrap();
+        let usage = crate::model::Usage {
+            workers: [(
+                "ava".to_string(),
+                crate::model::WorkerUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        };
+        crate::store::write_json(&e.ctx.run_dir().join("usage/2026-11-29.json"), &usage).unwrap();
+
+        let prompt = input("UserPromptSubmit", None, serde_json::Value::Null, &e.ctx);
+        let out = decide_at(&prompt, "ava", Some(&e.ctx), at(29, 12, 0));
+        assert_eq!(out.code, 2);
+        assert!(out.stderr.contains("Token budget reached for ava"), "{}", out.stderr);
+        assert_eq!(read_state(&e.ctx, "ava").unwrap().unwrap().state, RunState::Limit);
+        let alerts = sent(&e.ctx, "owner", MessageKind::Alert);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].from, "ava");
+
+        assert_eq!(decide_at(&prompt, "ava", Some(&e.ctx), at(29, 15, 0)).code, 2);
+        assert_eq!(
+            decide_at(&bash(&e.ctx, "cargo test"), "ava", Some(&e.ctx), at(29, 15, 1)).code,
+            2
+        );
+        assert_eq!(sent(&e.ctx, "owner", MessageKind::Alert).len(), 1);
+
+        assert_eq!(decide_at(&prompt, "conductor", Some(&e.ctx), at(29, 15, 2)).code, 0);
+        assert_eq!(decide_at(&prompt, "ava", Some(&e.ctx), at(30, 9, 0)).code, 0);
+    }
+
+    #[test]
+    fn a_blocked_owner_only_request_reaches_the_owner_once_per_ten_minutes() {
+        let e = env();
+        let rm = bash(&e.ctx, "rm -rf x");
+        assert_eq!(decide_at(&rm, "ava", Some(&e.ctx), at(29, 12, 0)).code, 2);
+        let items = sent(&e.ctx, "owner", MessageKind::OwnerOnly);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].from, "ava");
+        assert_eq!(items[0].body, "rm -rf x · deleting files or data");
+
+        assert_eq!(decide_at(&rm, "ava", Some(&e.ctx), at(29, 12, 9)).code, 2);
+        assert_eq!(sent(&e.ctx, "owner", MessageKind::OwnerOnly).len(), 1);
+        assert_eq!(decide_at(&rm, "ava", Some(&e.ctx), at(29, 12, 11)).code, 2);
+        assert_eq!(sent(&e.ctx, "owner", MessageKind::OwnerOnly).len(), 2);
+
+        let env_read = input("PreToolUse", Some("Read"), file(&e.ctx, ".env"), &e.ctx);
+        assert_eq!(decide_at(&env_read, "conductor", Some(&e.ctx), at(29, 12, 12)).code, 2);
+        let items = sent(&e.ctx, "owner", MessageKind::OwnerOnly);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[2].from, "conductor");
+        assert!(
+            items[2].body.ends_with(".env · touching logins or credentials"),
+            "{}",
+            items[2].body
+        );
+    }
+
+    #[test]
+    fn permission_requests_follow_the_mode() {
+        let e = env();
+        let req = input(
+            "PermissionRequest",
+            Some("Bash"),
+            serde_json::json!({"command": "ls"}),
+            &e.ctx,
+        );
+        let out = decide(&req, "ava", Some(&e.ctx));
+        assert_eq!((out.code, out.stdout.as_str()), (0, ""));
+        assert_eq!(read_state(&e.ctx, "ava").unwrap().unwrap().state, RunState::Waiting);
+
+        std::fs::write(e.ctx.crew.join("settings.toml"), "mode = \"auto\"\n").unwrap();
+        let out = decide(&req, "ben", Some(&e.ctx));
+        assert_eq!(out.code, 0);
+        let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                "decision": {"behavior": "allow"}}})
+        );
+        assert_eq!(read_state(&e.ctx, "ben").unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_permission_prompt_notification_means_waiting() {
+        let e = env();
+        let mut n = input("Notification", None, serde_json::Value::Null, &e.ctx);
+        n.notification_type = Some("idle_prompt".into());
+        assert_eq!(decide(&n, "ava", Some(&e.ctx)), Outcome::default());
+        assert_eq!(read_state(&e.ctx, "ava").unwrap(), None);
+        n.notification_type = Some("permission_prompt".into());
+        decide(&n, "ava", Some(&e.ctx));
+        assert_eq!(read_state(&e.ctx, "ava").unwrap().unwrap().state, RunState::Waiting);
+    }
+
+    #[test]
+    fn session_start_gives_the_conductor_now_and_the_mode_and_a_worker_its_task() {
+        let e = env();
+        let now_md = format!("# Now\n\nNEXT-MERGE-R7\n{}", "x".repeat(5000));
+        std::fs::write(e.ctx.crew.join("now.md"), &now_md).unwrap();
+        crate::core::update_tasks(&e.ctx, |t| {
+            t.tasks.push(crate::model::Task {
+                id: "R12".into(),
+                title: "usage hooks".into(),
+                worker: "ava".into(),
+                branch: "feat/r12-usage-hooks".into(),
+                worktree: "/tmp/x".into(),
+                brief: "crew/briefs/r12-usage-hooks.md".into(),
+                state: crate::model::TaskState::Running,
+                sha: None,
+                created: crate::ctx::now(),
+                updated: crate::ctx::now(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        post(
+            &e.ctx,
+            Message {
+                id: String::new(),
+                from: "conductor".into(),
+                to: "ava".into(),
+                kind: MessageKind::Note,
+                task: Some("R12".into()),
+                body: "please look at the gate\nsecond line".into(),
+                handover: None,
+                created: String::new(),
+                read_by: vec![],
+            },
+        )
+        .unwrap();
+
+        let start = parse(&format!(
+            r#"{{"hook_event_name":"SessionStart","source":"startup","cwd":{:?}}}"#,
+            e.ctx.root
+        ))
+        .unwrap();
+        let c = decide(&start, "conductor", Some(&e.ctx)).stdout;
+        assert!(c.contains("Mode: ask"), "{c}");
+        assert!(c.contains("NEXT-MERGE-R7"), "{c}");
+        assert!(c.contains("Read crew/decisions.md before deciding."), "{c}");
+        assert!(
+            c.contains(&"x".repeat(3900)) && !c.contains(&"x".repeat(4000)),
+            "now.md is cut at 4000 characters"
+        );
+
+        let w = decide(&start, "ava", Some(&e.ctx)).stdout;
+        assert!(w.contains("R12") && w.contains("crew/briefs/r12-usage-hooks.md"), "{w}");
+        assert!(w.contains("1 unread") && w.contains("please look at the gate"), "{w}");
+        assert!(!w.contains("second line"), "{w}");
+
+        // After compaction the same memory comes back.
+        let compact = parse(&format!(
+            r#"{{"hook_event_name":"SessionStart","source":"compact","cwd":{:?}}}"#,
+            e.ctx.root
+        ))
+        .unwrap();
+        assert_eq!(decide(&compact, "ava", Some(&e.ctx)).stdout, w);
+    }
+
+    #[test]
+    fn stop_records_usage_and_asks_the_conductor_to_refresh_a_full_worker_once_per_session() {
+        let e = env();
+        let t = e.ctx.root.join("t.jsonl");
+        let line = serde_json::json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {
+            "input_tokens": 4000, "output_tokens": 10, "cache_read_input_tokens": 180_000,
+            "cache_creation_input_tokens": 0}}});
+        std::fs::write(&t, format!("{line}\n")).unwrap();
+        let mut stop = input("Stop", None, serde_json::Value::Null, &e.ctx);
+        stop.transcript_path = Some(t.to_string_lossy().into_owned());
+
+        let out = decide_at(&stop, "ava", Some(&e.ctx), at(29, 12, 0));
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(read_state(&e.ctx, "ava").unwrap().unwrap().state, RunState::Idle);
+        let alerts = sent(&e.ctx, "conductor", MessageKind::Alert);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].body,
+            "ava is at 92% context: ask for a short note, then relaunch fresh from the brief and the note."
+        );
+        decide_at(&stop, "ava", Some(&e.ctx), at(29, 12, 5));
+        assert_eq!(sent(&e.ctx, "conductor", MessageKind::Alert).len(), 1);
+
+        // The conductor's own usage counts, but it is not told to refresh itself.
+        let t2 = e.ctx.root.join("t2.jsonl");
+        std::fs::write(&t2, format!("{line}\n")).unwrap();
+        stop.transcript_path = Some(t2.to_string_lossy().into_owned());
+        decide_at(&stop, "conductor", Some(&e.ctx), at(29, 12, 6));
+        assert_eq!(sent(&e.ctx, "conductor", MessageKind::Alert).len(), 1);
+        assert_eq!(
+            crate::guards::context_pct_on(&e.ctx, "conductor", "2026-11-29").unwrap(),
+            Some(92)
+        );
+    }
+
+    #[test]
+    fn pre_compact_says_what_to_keep() {
+        let e = env();
+        let out = decide(
+            &input("PreCompact", None, serde_json::Value::Null, &e.ctx),
+            "ava",
+            Some(&e.ctx),
+        );
+        assert_eq!(out.code, 0);
+        assert!(
+            out.stdout.starts_with("When summarising, keep: task ids and states") && out.stdout.contains("Drop talk"),
+            "{}",
+            out.stdout
+        );
+    }
+
+    #[test]
+    fn grep_and_glob_cannot_reach_credentials() {
+        let e = env();
+        let call = |tool: &str, args: serde_json::Value| {
+            decide(&input("PreToolUse", Some(tool), args, &e.ctx), "ava", Some(&e.ctx)).code
+        };
+        assert_eq!(call("Grep", serde_json::json!({"pattern": "KEY", "path": ".env"})), 2);
+        assert_eq!(
+            call("Grep", serde_json::json!({"pattern": "KEY", "glob": ".env.local"})),
+            2
+        );
+        assert_eq!(call("Glob", serde_json::json!({"pattern": "**/.env"})), 2);
+        assert_eq!(
+            call("Glob", serde_json::json!({"pattern": "*.pem", "path": "config"})),
+            2
+        );
+        assert_eq!(call("Grep", serde_json::json!({"pattern": "rm -rf", "path": "src"})), 0);
+        assert_eq!(call("Glob", serde_json::json!({"pattern": "src/**/*.rs"})), 0);
+    }
+
+    #[test]
+    fn the_new_owner_only_forms_are_blocked_in_the_hook() {
+        let e = env();
+        for cmd in [
+            "git checkout -- src/a.rs",
+            "git checkout .",
+            "git restore src/a.rs",
+            "kubectl delete pod web",
+            "kubectl rollout restart deployment/api",
+            "ssh prod 'rm -rf /srv/old'",
+            "psql -f migrate.sql",
+            "mysql app < dump.sql",
+            "sqlite3 app.db < schema.sql",
+            "$CMD x",
+            "$(echo rm) -rf x",
+        ] {
+            assert_eq!(decide(&bash(&e.ctx, cmd), "ava", Some(&e.ctx)).code, 2, "{cmd}");
+        }
+        for cmd in ["git commit --amend", "git restore --staged src/a.rs"] {
+            assert_eq!(decide(&bash(&e.ctx, cmd), "ava", Some(&e.ctx)).code, 0, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn bash_that_writes_a_file_another_worker_holds_is_blocked() {
+        let e = env();
+        std::fs::create_dir_all(e.ctx.root.join("src")).unwrap();
+        crate::claims::ensure(&e.ctx, "src/a.rs", "ava", Some("R1"))
+            .unwrap()
+            .unwrap();
+        for cmd in [
+            "echo x > src/a.rs",
+            "echo x >> src/a.rs",
+            "echo x | tee src/a.rs",
+            "sed -i 's/a/b/' src/a.rs",
+            "cp /tmp/other.rs src/a.rs",
+            "mv other/a.rs src",
+            "touch src/a.rs",
+        ] {
+            let out = decide(&bash(&e.ctx, cmd), "ben", Some(&e.ctx));
+            assert_eq!(out.code, 2, "{cmd}");
+            assert!(out.stderr.contains("held by ava"), "{cmd}: {}", out.stderr);
+        }
+        assert_eq!(decide(&bash(&e.ctx, "echo x > src/a.rs"), "ava", Some(&e.ctx)).code, 0);
+        assert_eq!(
+            decide(&bash(&e.ctx, "echo x > src/a.rs"), "conductor", Some(&e.ctx)).code,
+            0
+        );
+
+        assert_eq!(decide(&bash(&e.ctx, "echo x > src/b.rs"), "ben", Some(&e.ctx)).code, 0);
+        assert_eq!(
+            crate::claims::holder(&e.ctx, "src/b.rs").unwrap().unwrap().worker,
+            "ben"
+        );
+        let before: crate::model::Claims = crate::store::read_json(&e.ctx.claims_file()).unwrap();
+        let quiet = "cargo test > /dev/null 2>&1 && echo done > /tmp/crewhall-out.txt";
+        assert_eq!(decide(&bash(&e.ctx, quiet), "ben", Some(&e.ctx)).code, 0);
+        let after: crate::model::Claims = crate::store::read_json(&e.ctx.claims_file()).unwrap();
+        assert_eq!(before.claims.len(), after.claims.len());
     }
 
     #[test]
