@@ -83,8 +83,9 @@ const SERVICE_VERBS: &[&str] = &[
     "kill",
 ];
 
-static DESTRUCTIVE_SQL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(drop|truncate|delete\s+from)\b").expect("valid regex"));
+static DESTRUCTIVE_SQL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(drop|truncate|delete\s+from|source)\b|(^|[\s'"])\.read\b"#).expect("valid regex")
+});
 
 fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
     if depth > MAX_DEPTH {
@@ -114,6 +115,19 @@ fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
         {
             return Some(OwnerOnly::Delete);
         }
+    }
+    // A SQL client fed by a pipe with no SQL of its own: what it runs is unknown (`cat x.sql | psql`).
+    if cmd.contains('|')
+        && cmds.iter().any(|c| {
+            c.words.iter().any(|w| SQL_CLIENTS.contains(&program(w).as_str()))
+                && !c.words.iter().any(|w| {
+                    matches!(w.as_str(), "-c" | "-e" | "--command" | "--execute")
+                        || w.starts_with("--command=")
+                        || w.starts_with("--execute=")
+                })
+        })
+    {
+        return Some(OwnerOnly::Delete);
     }
     // A SQL client anywhere on the line: its SQL may come from an argument, a pipe or a heredoc.
     if cmds
@@ -368,7 +382,8 @@ fn classify_git(args: &[String]) -> Option<OwnerOnly> {
         "clean" if !rest.iter().any(|a| a == "--dry-run" || short_has(a, &['n'])) => Some(Delete),
         "rm" => Some(Delete),
         // Both overwrite uncommitted changes in the working tree; `restore --staged` alone only unstages.
-        "checkout" if has(&["--", "."]) => Some(Delete),
+        "checkout" if has(&["--", ".", "-f", "--force"]) => Some(Delete),
+        "switch" if has(&["--discard-changes", "-f", "--force"]) => Some(Delete),
         "restore" if !staged_only(rest) => Some(Delete),
         "stash" if matches!(first, "drop" | "clear") => Some(Delete),
         "worktree" if first == "remove" => Some(Delete),
@@ -1248,6 +1263,24 @@ mod tests {
         check(Restart, &["ssh -o BatchMode=yes prod 'sudo systemctl restart nginx'"]);
         assert_eq!(classify_command("ssh prod 'ls -la'"), None);
         assert_eq!(classify_command("ssh prod"), None);
+    }
+
+    #[test]
+    fn piped_sql_sourced_files_and_forced_switches_are_delete() {
+        for c in [
+            "cat x.sql | psql mydb",
+            "gunzip -c dump.sql.gz | mysql app",
+            "mysql app -e 'source wipe.sql'",
+            "sqlite3 app.db '.read wipe.sql'",
+            "git switch --discard-changes main",
+            "git switch -f main",
+            "git checkout -f main",
+        ] {
+            assert_eq!(classify_command(c), Some(Delete), "{c}");
+        }
+        assert_eq!(classify_command("psql -c 'select 1' | head"), None);
+        assert_eq!(classify_command("git switch feat/x"), None);
+        assert_eq!(classify_command("git checkout -b feat/x"), None);
     }
 
     #[test]

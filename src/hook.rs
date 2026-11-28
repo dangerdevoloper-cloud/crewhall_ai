@@ -306,9 +306,24 @@ fn bash_targets(ctx: &Ctx, input: &HookInput, command: &str) -> Vec<String> {
             {
                 p.push(name);
             }
-            (p.starts_with(&ctx.root) || p.starts_with(&worktrees)).then(|| p.to_string_lossy().into_owned())
+            let inside = p.starts_with(&ctx.root) || p.starts_with(&worktrees);
+            let shared = tracked(&p)
+                || crate::claims::holder(ctx, &p.to_string_lossy())
+                    .ok()
+                    .flatten()
+                    .is_some();
+            (inside && shared).then(|| p.to_string_lossy().into_owned())
         })
         .collect()
+}
+
+/// Files git tracks are shared between workers (so are files someone already claimed); a log or scratch file a
+/// worker writes in its own worktree (`cargo test > out.log`) is no one else's and needs no claim.
+fn tracked(p: &Path) -> bool {
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+        return false;
+    };
+    dir.is_dir() && crate::git::ok(dir, &["ls-files", "--error-unmatch", "--", &name.to_string_lossy()])
 }
 
 /// Remove `.` and `..` without touching the disk (the same rule as the claim keys).
@@ -961,6 +976,13 @@ mod tests {
             0
         );
 
+        // A tracked file is claimed on first write; an untracked log is nobody's and stays unclaimed.
+        crate::git::testing::commit_file(&e.ctx.root, "src/b.rs", "b\n");
+        assert_eq!(
+            decide(&bash(&e.ctx, "cargo test > out.log"), "ben", Some(&e.ctx)).code,
+            0
+        );
+        assert!(crate::claims::holder(&e.ctx, "out.log").unwrap().is_none());
         assert_eq!(decide(&bash(&e.ctx, "echo x > src/b.rs"), "ben", Some(&e.ctx)).code, 0);
         assert_eq!(
             crate::claims::holder(&e.ctx, "src/b.rs").unwrap().unwrap().worker,

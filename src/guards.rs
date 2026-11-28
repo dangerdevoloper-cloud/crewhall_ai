@@ -76,6 +76,11 @@ pub fn record_usage(ctx: &Ctx, worker: &str, transcript: &Path) -> Result<Worker
 }
 
 pub fn record_usage_on(ctx: &Ctx, worker: &str, transcript: &Path, date: &str) -> Result<WorkerUsage> {
+    // The crew list may declare the large window (`--model 'opus[1m]'`); transcripts rarely name it.
+    let declared_1m = crate::core::load_crew(ctx)
+        .ok()
+        .and_then(|c| crate::core::find_worker(&c, worker).and_then(|w| w.model.clone()))
+        .is_some_and(|m| m.contains("[1m]"));
     store::with_lock(&ctx.locks_dir().join("usage.lock"), || {
         let offsets_file = usage_dir(ctx).join("offsets.json");
         let mut offsets: BTreeMap<String, Offset> = store::read_json(&offsets_file)?;
@@ -113,7 +118,7 @@ pub fn record_usage_on(ctx: &Ctx, worker: &str, transcript: &Path, date: &str) -
             if context > 0 {
                 w.context_tokens = context;
                 // The transcript's model name rarely carries `[1m]`; a context past 200k proves the large window.
-                w.context_window = if m.model.contains("[1m]") || context > 200_000 {
+                w.context_window = if declared_1m || m.model.contains("[1m]") || context > 200_000 {
                     1_000_000
                 } else {
                     200_000
