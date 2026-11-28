@@ -659,43 +659,16 @@ fn decisions(text: &str) -> Vec<Decision> {
         .collect()
 }
 
-/// Set one row's status cell to `confirmed`, keeping every other byte of the file.
+/// Set one row's status cell to `confirmed` through the same code as `crewhall confirm`.
 fn confirm(ctx: &Ctx, id: &str) -> std::result::Result<(), Fail> {
-    let found = store::with_lock(&ctx.locks_dir().join("decisions.lock"), || {
-        let p = decisions_file(ctx);
-        if !p.exists() {
-            return Ok(false);
+    crate::notes::confirm(ctx, id).map_err(|e| {
+        let m = e.to_string();
+        if m.starts_with("no decision") || m.starts_with("reading") {
+            Fail(404, m)
+        } else {
+            Fail::from(e)
         }
-        let text = fs::read_to_string(&p)?;
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let hit = rows(&lines).into_iter().find(|(i, c)| {
-            c.first()
-                .is_some_and(|&(a, b)| lines[*i][a..b].trim().eq_ignore_ascii_case(id.trim()))
-        });
-        let Some((i, c)) = hit else {
-            return Ok(false);
-        };
-        let Some(&(a, b)) = c.get(4) else {
-            anyhow::bail!("decision {id} has no status cell");
-        };
-        let mut out = String::with_capacity(text.len());
-        for (n, line) in lines.iter().enumerate() {
-            if n == i {
-                out.push_str(&line[..a]);
-                out.push_str(" confirmed ");
-                out.push_str(&line[b..]);
-            } else {
-                out.push_str(line);
-            }
-        }
-        store::write_atomic(&p, out.as_bytes())?;
-        Ok(true)
-    })?;
-    if found {
-        Ok(())
-    } else {
-        Err(Fail(404, format!("no decision {id} in crew/decisions.md")))
-    }
+    })
 }
 
 // ---------- inbox and gate ----------

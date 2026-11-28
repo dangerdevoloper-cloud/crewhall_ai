@@ -55,8 +55,11 @@ fn read_cmd(id: &str, reader: &str) -> String {
     format!("crewhall inbox read {id} --as {reader}")
 }
 
+/// Tasks the worker should be working on: running, or sent back to it for more.
 fn running(w: &WorkerView) -> impl Iterator<Item = &TaskView> {
-    w.tasks.iter().filter(|t| t.state == "running")
+    w.tasks
+        .iter()
+        .filter(|t| t.state == "running" || t.state == "sent_back")
 }
 
 /// Most urgent first. The report's `waiting` list is the owner's and leaves hand-overs and questions out in auto
@@ -184,6 +187,31 @@ fn tick_items(ctx: &Ctx) -> Result<Vec<TickItem>> {
             text,
             format!("crewhall peek {}", w.id),
         ));
+    }
+
+    for w in r.workers.iter().filter(|w| w.state == "limit") {
+        let text = format!("{} hit a usage limit", w.name);
+        let task = w.tasks.first().map(|t| t.id.as_str());
+        out.push(item("limit", task, Some(&w.id), text, "crewhall budget".into()));
+    }
+
+    if let Some(g) = r.last_gate.as_ref().filter(|g| g.green && r.frozen.is_none()) {
+        let ready: Vec<&str> = g
+            .tips
+            .iter()
+            .filter(|tip| r.tasks.iter().any(|t| t.id == tip.task && t.state == "accepted"))
+            .map(|tip| tip.task.as_str())
+            .collect();
+        if !ready.is_empty() {
+            let text = format!("the gate is green for {}: merge it", ready.join(", "));
+            out.push(item(
+                "merge",
+                ready.first().copied(),
+                None,
+                text,
+                "crewhall merge".into(),
+            ));
+        }
     }
 
     let gated = |id: &str| {
@@ -779,6 +807,37 @@ mod tests {
             session_id: None,
         };
         store::write_json(&e.ctx.state_dir().join(format!("{worker}.json")), &s).unwrap();
+    }
+
+    #[test]
+    fn tick_names_a_green_gate_to_merge_a_limit_and_an_idle_sent_back_task() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        add_worker(&e.ctx, "Ben");
+        task(&e, "R1", "ava", TaskState::Accepted, "/nowhere/r1");
+        task(&e, "R2", "ben", TaskState::SentBack, "/nowhere/r2");
+        idle_since(&e, "ben", 30);
+        core::write_state(&e.ctx, "ava", RunState::Limit, "Stop", None).unwrap();
+        let g = crate::model::GateResult {
+            id: "g1".into(),
+            started: stamp(),
+            finished: stamp(),
+            base: "b".into(),
+            tips: vec![crate::model::BranchTip {
+                task: "R1".into(),
+                branch: "feat/r1".into(),
+                sha: "s".into(),
+            }],
+            merged: Some("m".into()),
+            steps: vec![],
+            green: true,
+            error: None,
+        };
+        store::write_json(&e.ctx.gates_dir().join("latest.json"), &g).unwrap();
+        let kinds: Vec<String> = tick_items(&e.ctx).unwrap().into_iter().map(|i| i.kind).collect();
+        assert!(kinds.contains(&"merge".to_string()), "{kinds:?}");
+        assert!(kinds.contains(&"limit".to_string()), "{kinds:?}");
+        assert!(kinds.contains(&"idle".to_string()), "{kinds:?}");
     }
 
     /// Ava handed R1 over; Ben has been idle for 25 minutes on R2; Ava asked the owner for something only they may do.
