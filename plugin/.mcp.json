@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "crewhall": { "command": "crewhall", "args": ["mcp"] }
+  }
+}

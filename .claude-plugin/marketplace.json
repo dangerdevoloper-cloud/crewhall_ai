@@ -1,0 +1,11 @@
+{
+  "name": "crewhall",
+  "owner": { "name": "Crewhall contributors" },
+  "plugins": [
+    {
+      "name": "crewhall",
+      "source": "./plugin",
+      "description": "Turn this Claude Code session into the conductor of a crew of worker sessions, with briefs, hand-overs with proof, a gate before merge and an owner-only list no agent can cross."
+    }
+  ]
+}
