@@ -42,6 +42,8 @@ pub struct Report {
     pub skipped: Vec<PathBuf>,
     /// Stacks found in the root, e.g. "cargo", "npm".
     pub detected: Vec<String>,
+    /// What happened to the main-branch pre-push hook.
+    pub hook: String,
 }
 
 pub fn run(ctx: &Ctx, args: &InitArgs) -> Result<()> {
@@ -58,6 +60,7 @@ pub fn run(ctx: &Ctx, args: &InitArgs) -> Result<()> {
     } else {
         println!("detected {}", r.detected.join(", "));
     }
+    println!("hook     {}", r.hook);
     Ok(())
 }
 
@@ -85,6 +88,7 @@ pub fn init(ctx: &Ctx, force: bool) -> Result<Report> {
     for (name, text) in HOME_FILES {
         write_file(&mut r, &ctx.config_home.join(name), text, false)?;
     }
+    r.hook = crate::setup::install_pre_push(ctx)?;
     Ok(r)
 }
 
