@@ -53,6 +53,26 @@ test('cards and panes show the model or "default", and the areas', async ({ page
   await expect(pane(page, 'Ava').locator('.sline')).toContainText(/since \d\d:\d\d/);
 });
 
+test('the pane\'s second line shows who decides permissions, the brief and the dispatcher', async ({ page }) => {
+  await page.goto('/');
+  await openWorkers(page);
+  const line = pane(page, 'Ava').locator('.sline2');
+  await expect(line).toHaveText('permissions: ask·crew/briefs/r5-launch.md· dispatched by ◆ conductor');
+  await expect(pane(page, 'Dana').locator('.sline2')).toContainText('crew/briefs/r4-tasks.md');
+  await expect(page.locator('.sline2').filter({ hasText: 'shell' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Conductor decides' }).click();
+  await expect(line.locator('.bp')).toHaveText('▸▸ conductor decides');
+});
+
+test('the conductor status line carries the conductor\'s own context meter', async ({ page }) => {
+  await page.goto('/');
+  const m = page.locator('#csline .meter');
+  await expect(m.locator('.val')).toHaveText('38%');
+  await expect(m).not.toHaveClass(/m-warn|m-crit/);
+  expect(await m.locator('.fill').evaluate((f) => f.style.width)).toBe('38%');
+  await expect(m).toContainText('ctx');
+});
+
 test('elapsed time since the task started ticks every second', async ({ page }) => {
   await page.clock.install({ time: new Date('2026-11-29T05:10:00Z') });
   await page.goto('/');

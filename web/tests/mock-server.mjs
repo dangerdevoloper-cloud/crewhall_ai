@@ -40,12 +40,12 @@ const TEXTS = {
 
 function fresh(opts = {}) {
   const tasks = [
-    { id: 'R3', title: 'Init, crew list, brief template and lint', worker: 'cole', branch: 'feat/r3-init', state: 'merged', sha: '0a1b2c3d4e5f60718293a4b5c6d7e8f901234567', updated: '2026-11-29T03:40:00Z' },
-    { id: 'R4', title: 'Assign, hand-over, review, inbox, status', worker: 'dana', branch: 'feat/r4-tasks', state: 'sent_back', sha: null, updated: '2026-11-29T04:30:00Z' },
-    { id: 'R5', title: 'Launch workers in tmux windows', worker: 'ava', branch: 'feat/r5-launch', state: 'running', sha: null, updated: '2026-11-29T04:58:00Z' },
-    { id: 'R6', title: 'Notes and the tick', worker: 'kate', branch: 'feat/r6-notes', state: 'accepted', sha: '5e21a90cd4b3a2f1e0d9c8b7a6f5e4d3c2b1a098', updated: '2026-11-29T04:50:00Z' },
-    { id: 'R7', title: 'Telegram bot', worker: 'ben', branch: 'feat/r7-telegram', state: 'running', sha: null, updated: '2026-11-29T05:00:00Z' },
-    { id: 'R8', title: 'Local web server', worker: 'jack', branch: 'feat/r8-web', state: 'handed_over', sha: 'b81f04c2e7a1d3f5b9c0e2a4f6d8b1c3e5a7f9d0', updated: '2026-11-29T05:02:00Z' },
+    { id: 'R3', title: 'Init, crew list, brief template and lint', worker: 'cole', branch: 'feat/r3-init', brief: 'crew/briefs/r3-init.md', state: 'merged', sha: '0a1b2c3d4e5f60718293a4b5c6d7e8f901234567', updated: '2026-11-29T03:40:00Z' },
+    { id: 'R4', title: 'Assign, hand-over, review, inbox, status', worker: 'dana', branch: 'feat/r4-tasks', brief: 'crew/briefs/r4-tasks.md', state: 'sent_back', sha: null, updated: '2026-11-29T04:30:00Z' },
+    { id: 'R5', title: 'Launch workers in tmux windows', worker: 'ava', branch: 'feat/r5-launch', brief: 'crew/briefs/r5-launch.md', state: 'running', sha: null, updated: '2026-11-29T04:58:00Z' },
+    { id: 'R6', title: 'Notes and the tick', worker: 'kate', branch: 'feat/r6-notes', brief: 'crew/briefs/r6-notes.md', state: 'accepted', sha: '5e21a90cd4b3a2f1e0d9c8b7a6f5e4d3c2b1a098', updated: '2026-11-29T04:50:00Z' },
+    { id: 'R7', title: 'Telegram bot', worker: 'ben', branch: 'feat/r7-telegram', brief: 'crew/briefs/r7-telegram.md', state: 'running', sha: null, updated: '2026-11-29T05:00:00Z' },
+    { id: 'R8', title: 'Local web server', worker: 'jack', branch: 'feat/r8-web', brief: 'crew/briefs/r8-web.md', state: 'handed_over', sha: 'b81f04c2e7a1d3f5b9c0e2a4f6d8b1c3e5a7f9d0', updated: '2026-11-29T05:02:00Z' },
   ];
   // context_pct 50 / 80 / 95 cover the meter's plain, amber and red bands (R14).
   const crew = [
@@ -111,7 +111,7 @@ function report() {
   }
   return {
     settings: { mode: S.mode, language: 'en', daily_token_budget: null, worker_token_budget: null, context_refresh_pct: 90, specialist_every_days: 1, min_free_disk_gb: 5, tmux_session: 'crewhall', telegram: false },
-    workers, tasks: S.tasks, conductor_unread: cond.length, owner_unread: owner.length, waiting, last_gate: S.gate, frozen: S.frozen,
+    workers, tasks: S.tasks, conductor_context_pct: 38, conductor_unread: cond.length, owner_unread: owner.length, waiting, last_gate: S.gate, frozen: S.frozen,
   };
 }
 
@@ -251,8 +251,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
     case 'POST /api/crew/add': {
-      const id = String(b.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
-      if (!id || !['claude', 'codex', 'gemini', 'aider'].includes(b.cli)) return send(res, 400, { error: 'crew add needs a name and a known cli' });
+      // As main answers: a missing field is bad input (400); crew::add refusing the CLI is a refusal (409).
+      if (typeof b.name !== 'string' || typeof b.cli !== 'string') return send(res, 400, { error: 'crew add needs { name, cli }' });
+      const id = b.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+      if (!id) return send(res, 409, { error: `a worker name needs a letter or digit: ${JSON.stringify(b.name)}` });
+      if (!['claude', 'codex', 'gemini', 'aider'].includes(b.cli)) return send(res, 409, { error: `--cli must be one of claude, codex, gemini, aider: ${JSON.stringify(b.cli)}` });
       if (S.crew.some((x) => x.id === id)) return send(res, 409, { error: `a worker ${id} already exists` });
       S.crew.push({ id, name: b.name, cli: b.cli, model: b.model ?? null, effort: b.effort ?? null, areas: b.areas || [], context_pct: null, session: null, task_started: null, state: 'unknown', since: null });
       return send(res, 200, { ok: true });

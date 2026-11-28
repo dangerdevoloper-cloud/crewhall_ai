@@ -176,6 +176,10 @@ html,body{margin:0;background:var(--canvas)}
 .perm .hint{flex-basis:100%;color:var(--error)}
 .wp .prompt{height:36px;background:var(--canvas)}
 .wp .sline{height:24px}
+.sline2{display:flex;align-items:center;gap:6px;padding:0 12px 4px;background:var(--s2);font:500 11px/16px var(--monof);color:var(--faint);white-space:nowrap;overflow:hidden}
+.sline2>span{flex:none}
+.sline2>.shrink{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.sline2 .bp{color:var(--waiting)}
 /* The status line holds the design's whole row where the pane is wide (zoomed, or the wide last pane); a narrow
    pane drops "since", which its worker card still shows. */
 .wp{container-type:inline-size}
