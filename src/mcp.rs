@@ -118,7 +118,7 @@ fn tool_list() -> Vec<Value> {
         (
             "release",
             "Release your claim on a file.",
-            json!({ "path": path }),
+            json!({ "path": path, "task": task }),
             vec!["path"],
         ),
         (
@@ -228,7 +228,7 @@ fn tool(ctx: &Ctx, caller: &str, name: &str, args: &Value) -> Result<String> {
             let a = ClaimArgs {
                 path: path.into(),
                 worker: me,
-                task: None,
+                task: task.map(String::from),
             };
             claims::release(ctx, &a)?;
             format!("{path} released")
@@ -560,7 +560,7 @@ mod tests {
         assert!(text.contains("ava"), "{text}");
         let text = failed(root, "ben", "release", json!({"path": "src/mcp.rs"}));
         assert!(text.contains("ava"), "{text}");
-        ok(root, "ava", "release", json!({"path": "src/mcp.rs"}));
+        ok(root, "ava", "release", json!({"path": "src/mcp.rs", "task": "R11"}));
         assert_eq!(claims::holder(&e.ctx, "src/mcp.rs").unwrap(), None);
         failed(root, "ava", "claim", json!({}));
     }
