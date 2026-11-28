@@ -229,14 +229,15 @@ fn notify_with(ctx: &Ctx, text: &str, base: &str) -> Result<()> {
     if !report::load_settings(ctx)?.telegram || !path.exists() {
         return Ok(());
     }
+    // Marked as pushed before the send, so a bot running at the same moment does not send it a second time.
+    update_state(ctx, |s| s.pushed.push(id.clone()))?;
     let sent = load_config(&path).and_then(|cfg| send(&Api::new(base, &cfg.token), require_chat(&cfg)?, text, None));
-    match sent {
-        Ok(()) => update_state(ctx, |s| s.pushed.push(id)),
-        Err(e) => {
-            eprintln!("crewhall: the alert is in the owner's inbox; Telegram did not get it: {e:#}");
-            Ok(())
-        }
+    if let Err(e) = sent {
+        eprintln!("crewhall: the alert is in the owner's inbox; Telegram did not get it: {e:#}");
+        // Left for the bot to push on its next round.
+        update_state(ctx, |s| s.pushed.retain(|p| *p != id))?;
     }
+    Ok(())
 }
 
 // ---------- the bot ----------
@@ -303,7 +304,11 @@ fn poll_once(ctx: &Ctx, api: &Api, chat: i64, timeout: u64) -> Result<()> {
                 continue;
             }
             if let Some(id) = q["id"].as_str() {
-                api.call("answerCallbackQuery", json!({ "callback_query_id": id }))?;
+                // A press from long ago cannot be answered any more; the press itself still counts.
+                report_failure(
+                    api.call("answerCallbackQuery", json!({ "callback_query_id": id }))
+                        .map(|_| ()),
+                );
             }
             on_button(ctx, &mut state.send_back, q["data"].as_str().unwrap_or(""))
         } else {
@@ -311,7 +316,8 @@ fn poll_once(ctx: &Ctx, api: &Api, chat: i64, timeout: u64) -> Result<()> {
         };
         let replies = result.unwrap_or_else(|e| vec![(format!("Could not do that: {e:#}"), None)]);
         for (text, buttons) in replies {
-            send(api, chat, &text, buttons)?;
+            // A reply that fails is reported, never retried: the action is done and the offset must move on.
+            report_failure(send(api, chat, &text, buttons));
         }
     }
     let offset = next_offset(&updates, state.offset);
@@ -320,6 +326,13 @@ fn poll_once(ctx: &Ctx, api: &Api, chat: i64, timeout: u64) -> Result<()> {
         s.offset = offset;
         s.send_back = send_back;
     })
+}
+
+/// API errors are already token-free (see `Api::call`).
+fn report_failure(r: Result<()>) {
+    if let Err(e) = r {
+        eprintln!("crewhall: telegram: {e:#}");
+    }
 }
 
 type Reply = (String, Option<Value>);
@@ -532,7 +545,7 @@ mod tests {
     }
 
     impl Fake {
-        fn start(updates: Value, fail: bool) -> Fake {
+        fn start(updates: Value, fail: Option<&'static str>) -> Fake {
             let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
             let base = format!("http://{}", server.server_addr().to_ip().unwrap());
             let calls = Arc::new(Mutex::new(vec![]));
@@ -546,7 +559,7 @@ mod tests {
                     req.as_reader().read_to_string(&mut body).unwrap();
                     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     c.lock().unwrap().push((path, method.clone(), body));
-                    let (code, answer) = if fail {
+                    let (code, answer) = if fail == Some(method.as_str()) {
                         (
                             401,
                             json!({"ok": false, "error_code": 401, "description": "Unauthorized"}),
@@ -608,7 +621,7 @@ mod tests {
         let e = env();
         std::fs::write(e.ctx.crew.join("settings.toml"), "telegram = true\n").unwrap();
         write_config(&e.ctx, 0o600);
-        let fake = Fake::start(json!([]), false);
+        let fake = Fake::start(json!([]), None);
         notify_with(&e.ctx, "main is red", &fake.base).unwrap();
 
         let owner = messages_for(&e.ctx, "owner", true).unwrap();
@@ -630,7 +643,7 @@ mod tests {
     fn notify_with_telegram_off_only_posts_the_alert() {
         let e = env();
         write_config(&e.ctx, 0o600);
-        let fake = Fake::start(json!([]), false);
+        let fake = Fake::start(json!([]), None);
         notify_with(&e.ctx, "budget reached", &fake.base).unwrap();
         assert_eq!(messages_for(&e.ctx, "owner", true).unwrap().len(), 1);
         assert!(fake.calls.lock().unwrap().is_empty());
@@ -659,7 +672,7 @@ mod tests {
         .unwrap();
         let fake = Fake::start(
             json!([text_from(99, 1, "/status"), text_from(OWNER, 2, "/status")]),
-            false,
+            None,
         );
         poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
 
@@ -688,7 +701,7 @@ mod tests {
             json!([{"update_id": 5, "callback_query": {
                 "id": "cb1", "from": {"id": OWNER}, "data": format!("decline:{id}"),
                 "message": {"message_id": 9, "chat": {"id": OWNER}}}}]),
-            false,
+            None,
         );
         poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
 
@@ -709,7 +722,7 @@ mod tests {
     #[test]
     fn plain_text_reaches_the_conductor_as_a_note_from_the_owner() {
         let e = env();
-        let fake = Fake::start(json!([text_from(OWNER, 1, "add a dark mode")]), false);
+        let fake = Fake::start(json!([text_from(OWNER, 1, "add a dark mode")]), None);
         poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
 
         let got = messages_for(&e.ctx, "conductor", true).unwrap();
@@ -721,11 +734,25 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reply_still_moves_the_offset_so_nothing_is_done_twice() {
+        let e = env();
+        let fake = Fake::start(
+            json!([text_from(OWNER, 1, "first"), text_from(OWNER, 2, "second")]),
+            Some("sendMessage"),
+        );
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+
+        assert_eq!(messages_for(&e.ctx, "conductor", true).unwrap().len(), 2);
+        assert_eq!(load_state(&e.ctx).unwrap().offset, 3);
+    }
+
+    #[test]
     fn new_owner_only_items_are_pushed_once_with_buttons() {
         let e = env();
         add_worker(&e.ctx, "Ava");
         let id = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
-        let fake = Fake::start(json!([]), false);
+        let fake = Fake::start(json!([]), None);
         push_new(&e.ctx, &fake.api(), OWNER).unwrap();
         push_new(&e.ctx, &fake.api(), OWNER).unwrap();
 
@@ -747,7 +774,7 @@ mod tests {
 
     #[test]
     fn api_errors_never_contain_the_token() {
-        let fake = Fake::start(json!([]), true);
+        let fake = Fake::start(json!([]), Some("sendMessage"));
         let err = fake
             .api()
             .call("sendMessage", json!({"chat_id": OWNER, "text": "x"}))
