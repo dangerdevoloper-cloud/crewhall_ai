@@ -17,6 +17,14 @@ pub fn say(_ctx: &Ctx, _worker: &str, _text: &str) -> Result<()> {
 pub fn peek(_ctx: &Ctx, _worker: &str, _lines: usize) -> Result<()> {
     bail!("not built yet: peek")
 }
+/// The last `lines` lines of a worker's screen (tmux) or log (background session). Used by the web console.
+pub fn capture(_ctx: &Ctx, _worker: &str, _lines: usize) -> Result<String> {
+    bail!("not built yet: capture")
+}
+/// Type `text` into a worker's session once its input line is ready. Used by `say` and the web console.
+pub fn send(_ctx: &Ctx, _worker: &str, _text: &str) -> Result<()> {
+    bail!("not built yet: send")
+}
 pub fn grid(_ctx: &Ctx) -> Result<()> {
     bail!("not built yet: grid")
 }

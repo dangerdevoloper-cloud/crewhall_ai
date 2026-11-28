@@ -36,6 +36,7 @@ pub fn gate(ctx: &Ctx, a: &GateArgs) -> Result<()> {
 }
 
 pub fn merge(ctx: &Ctx) -> Result<()> {
+    refuse_if_frozen(ctx)?;
     let root = &ctx.root;
     let Some(r) = store::read_json::<Option<GateResult>>(&ctx.gates_dir().join("latest.json"))? else {
         bail!("no gate result yet: run `crewhall gate` first");
@@ -101,17 +102,41 @@ pub fn merge(ctx: &Ctx) -> Result<()> {
 
 /// Take the gate lock, run the gate and write `<id>.json` and `latest.json`, green or red.
 fn run_gate(ctx: &Ctx, ids: &[String]) -> Result<GateResult> {
+    refuse_if_frozen(ctx)?;
+    let tasks = pick_tasks(ctx, ids)?;
+    run_on(ctx, &tasks, "latest.json")
+}
+
+/// Run the gate steps on main itself, with no branch merged (D14.1). The result goes to `main-latest.json`, so
+/// it never stands in for a merge gate.
+pub fn check_main(ctx: &Ctx) -> Result<GateResult> {
+    run_on(ctx, &[], "main-latest.json")
+}
+
+/// Merges stop while main is red.
+fn refuse_if_frozen(ctx: &Ctx) -> Result<()> {
+    if let Some(f) = crate::report::load_frozen(ctx)? {
+        bail!(
+            "merges are frozen since {}: main is red at {} ({}). Fix main, run `crewhall main-check`, then `crewhall unfreeze`",
+            f.since,
+            &f.sha[..f.sha.len().min(9)],
+            f.reason
+        );
+    }
+    Ok(())
+}
+
+fn run_on(ctx: &Ctx, tasks: &[Task], latest: &str) -> Result<GateResult> {
     let config: GateConfig = store::read_toml(&ctx.gate_file())?;
     if config.steps.is_empty() {
         bail!("no steps in {}: add [[step]] tables", ctx.gate_file().display());
     }
-    let tasks = pick_tasks(ctx, ids)?;
     let held = store::try_with_lock(&ctx.locks_dir().join("gate.lock"), || {
         let root = &ctx.root;
         let main = git::main_branch(root)?;
         let base = git::sha(root, &format!("refs/heads/{main}"))?;
         let mut tips = vec![];
-        for t in &tasks {
+        for t in tasks {
             tips.push(BranchTip {
                 task: t.id.clone(),
                 branch: t.branch.clone(),
@@ -138,7 +163,7 @@ fn run_gate(ctx: &Ctx, ids: &[String]) -> Result<GateResult> {
             error,
         };
         store::write_json(&ctx.gates_dir().join(format!("{}.json", r.id)), &r)?;
-        store::write_json(&ctx.gates_dir().join("latest.json"), &r)?;
+        store::write_json(&ctx.gates_dir().join(latest), &r)?;
         removed?;
         Ok(r)
     })?;
@@ -356,6 +381,28 @@ mod tests {
 
     fn gate_all(e: &Env) -> Result<()> {
         gate(&e.ctx, &GateArgs { tasks: vec![] })
+    }
+
+    #[test]
+    fn a_frozen_main_refuses_gate_and_merge_and_main_check_writes_its_own_result() {
+        let e = env();
+        steps(&e, "[[step]]\nname = \"ok\"\nrun = \"true\"\n");
+        accepted(&e, "R1", "a.txt", "a\n");
+        let main = check_main(&e.ctx).unwrap();
+        assert!(main.green && main.tips.is_empty());
+        assert!(e.ctx.gates_dir().join("main-latest.json").exists());
+        assert!(!e.ctx.gates_dir().join("latest.json").exists());
+        store::write_json(
+            &e.ctx.run_dir().join("frozen.json"),
+            &crate::model::Frozen {
+                since: now(),
+                reason: "test red".into(),
+                sha: "abcdef0123".into(),
+            },
+        )
+        .unwrap();
+        assert!(gate_all(&e).unwrap_err().to_string().contains("frozen"));
+        assert!(merge(&e.ctx).unwrap_err().to_string().contains("frozen"));
     }
 
     fn scratch_is_empty(e: &Env) -> bool {

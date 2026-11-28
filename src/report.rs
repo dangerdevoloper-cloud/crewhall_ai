@@ -82,6 +82,58 @@ pub fn load_settings(ctx: &Ctx) -> Result<Settings> {
     store::read_toml(&ctx.crew.join("settings.toml"))
 }
 
+pub fn save_settings(ctx: &Ctx, s: &Settings) -> Result<()> {
+    store::write_toml(&ctx.crew.join("settings.toml"), s)
+}
+
+/// Set who decides (D2). Accepts "ask" or "auto".
+pub fn set_mode(ctx: &Ctx, value: &str) -> Result<crate::model::Mode> {
+    let mode = match value.trim().to_lowercase().as_str() {
+        "ask" | "ask me" => crate::model::Mode::Ask,
+        "auto" | "conductor" | "conductor decides" => crate::model::Mode::Auto,
+        other => anyhow::bail!("mode must be ask or auto, not {other:?}"),
+    };
+    store::with_lock(&ctx.locks_dir().join("settings.lock"), || {
+        let mut s = load_settings(ctx)?;
+        s.mode = mode;
+        save_settings(ctx, &s)
+    })?;
+    Ok(mode)
+}
+
+/// The owner settles an owner-only request (D3): `done` means the owner did it by hand. The request is marked read
+/// for the owner and the conductor, and the worker that asked is told.
+pub fn resolve_owner_only(ctx: &Ctx, message_id: &str, done: bool) -> Result<()> {
+    let m = core::mark_read(ctx, message_id, "owner")?;
+    if m.kind != MessageKind::OwnerOnly {
+        anyhow::bail!("{message_id} is not an owner-only request");
+    }
+    core::mark_read(ctx, message_id, "conductor")?;
+    let body = if done {
+        format!("The owner did it by hand: {}", m.body.lines().next().unwrap_or(""))
+    } else {
+        format!(
+            "The owner declined: {}. Carry on without it.",
+            m.body.lines().next().unwrap_or("")
+        )
+    };
+    core::post(
+        ctx,
+        crate::model::Message {
+            id: String::new(),
+            from: "owner".into(),
+            to: m.from.clone(),
+            kind: MessageKind::Note,
+            task: m.task.clone(),
+            body,
+            handover: None,
+            created: String::new(),
+            read_by: vec![],
+        },
+    )?;
+    Ok(())
+}
+
 pub fn load_frozen(ctx: &Ctx) -> Result<Option<Frozen>> {
     store::read_json(&ctx.run_dir().join("frozen.json"))
 }
@@ -201,6 +253,26 @@ mod tests {
         let kinds: Vec<_> = r.waiting.iter().map(|w| w.kind.as_str()).collect();
         assert_eq!(kinds, vec!["owner_only"]);
         assert_eq!(r.waiting[0].text, "first line");
+    }
+
+    #[test]
+    fn resolving_an_owner_only_request_tells_the_worker() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        let id = core::post(&e.ctx, msg("owner", MessageKind::OwnerOnly)).unwrap();
+        resolve_owner_only(&e.ctx, &id, false).unwrap();
+        assert!(build(&e.ctx).unwrap().waiting.is_empty());
+        let told = core::messages_for(&e.ctx, "ava", true).unwrap();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].body.starts_with("The owner declined: first line"));
+    }
+
+    #[test]
+    fn mode_is_saved() {
+        let e = env();
+        assert_eq!(set_mode(&e.ctx, "auto").unwrap(), crate::model::Mode::Auto);
+        assert_eq!(load_settings(&e.ctx).unwrap().mode, crate::model::Mode::Auto);
+        assert!(set_mode(&e.ctx, "maybe").is_err());
     }
 
     #[test]
