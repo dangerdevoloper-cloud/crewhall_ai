@@ -71,6 +71,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::Stop { worker } => launch::stop(&ctx, &worker)?,
         Cmd::Say { worker, text } => launch::say(&ctx, &worker, &text)?,
         Cmd::Peek { worker, lines } => launch::peek(&ctx, &worker, lines)?,
+        Cmd::Allow { worker } => launch::answer_permission(&ctx, &worker, true)?,
+        Cmd::Deny { worker } => launch::answer_permission(&ctx, &worker, false)?,
         Cmd::Grid => launch::grid(&ctx)?,
         Cmd::Run { worker, command } => return launch::run(&ctx, &worker, &command),
         Cmd::Tick(j) => notes::tick(&ctx, j.json)?,

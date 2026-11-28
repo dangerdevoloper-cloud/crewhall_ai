@@ -124,7 +124,7 @@ it is; the schedule is `specialist_every_days` in `crew/settings.toml`.
 `crewhall --help` lists them. Each command name below is followed by what it is for.
 
 - Setup: `init`, `doctor`, `mode`
-- Crew: `crew add|list|rename|remove`, `launch`, `stop`, `say`, `peek`, `grid`, `run`
+- Crew: `crew add|list|rename|remove`, `launch`, `stop`, `say`, `peek`, `allow`, `deny`, `grid`, `run`
 - Tasks: `brief new|lint`, `assign`, `handover`, `accept`, `send-back`, `tracker`
 - Gate: `gate`, `merge`, `main-check`, `unfreeze`
 - Messages: `inbox list|send|read`, `notify`, `telegram run|test`

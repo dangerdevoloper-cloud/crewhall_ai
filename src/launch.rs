@@ -250,8 +250,11 @@ pub(crate) fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
     }
 
     let settings = write_settings(ctx, t, &w)?;
+    let mcp = write_mcp_config(ctx, t, &w)?;
     let mut args = vec![
-        "--name".to_string(),
+        "--mcp-config".to_string(),
+        mcp.to_string_lossy().into_owned(),
+        "--name".into(),
         w.name.clone(),
         "--permission-mode".into(),
         "default".into(),
@@ -371,11 +374,21 @@ fn write_settings(ctx: &Ctx, t: &Tools, w: &Worker) -> Result<PathBuf> {
     let path = ctx.run_dir().join("settings").join(format!("{}.json", w.id));
     // The crew's own commands are guarded by the hook and spend no tokens; asking the owner for each would only
     // stall the worker. Everything else follows the mode (D2).
-    let permissions = json!({"allow": ["Bash(crewhall:*)", format!("Bash({exe}:*)")]});
+    let bin = t.exe.to_string_lossy();
+    let permissions = json!({"allow": ["Bash(crewhall:*)", format!("Bash({bin}:*)"), "mcp__crewhall"]});
     store::write_json(
         &path,
         &json!({"env": {"CREWHALL_WORKER": w.id}, "hooks": hooks, "permissions": permissions}),
     )?;
+    Ok(path)
+}
+
+/// The crew's MCP server for one worker, so it can ask who owns a file or what was decided without reading long
+/// files, whether or not the plugin is installed (D6).
+fn write_mcp_config(ctx: &Ctx, t: &Tools, w: &Worker) -> Result<PathBuf> {
+    let path = ctx.run_dir().join("settings").join(format!("{}-mcp.json", w.id));
+    let server = json!({"command": t.exe.to_string_lossy(), "args": ["mcp"], "env": {"CREWHALL_WORKER": w.id}});
+    store::write_json(&path, &json!({"mcpServers": {"crewhall": server}}))?;
     Ok(path)
 }
 
@@ -606,12 +619,15 @@ pub(crate) fn answer_permission_with(ctx: &Ctx, t: &Tools, who: &str, allow: boo
     Ok(())
 }
 
-/// Claude Code's permission dialog: a dialog on screen (not the question quoted above a free input line) with the
-/// "proceed" question, or the numbered list with the cursor on `1. Yes`.
+/// Claude Code's permission dialog: a dialog on screen (not the question quoted above a free input line) that asks
+/// to run, edit, create or allow something. A numbered `1. Yes` list alone is not enough: other popups (the auto-mode
+/// tip) have one too, and answering them is not answering a permission.
 fn asks_permission(screen: &str) -> bool {
-    classify(screen) == Screen::Dialog
-        && (screen.contains("Do you want to proceed?")
-            || screen.lines().filter_map(cursor).any(|c| c.starts_with("1. Yes")))
+    static ASK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"Do you want to (proceed|make this edit|create|allow|delete|overwrite)")
+            .expect("valid pattern")
+    });
+    classify(screen) == Screen::Dialog && ASK.is_match(screen)
 }
 
 /// `claude logs` is the raw terminal stream: drop escape sequences and carriage returns.
@@ -1035,6 +1051,10 @@ mod tests {
 
         let settings = after(cl, "--settings");
         assert_eq!(Path::new(settings), e.ctx.run_dir().join("settings/eve.json"));
+        let mcp: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(after(cl, "--mcp-config")).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["crewhall"]["args"][0], "mcp");
+        assert_eq!(mcp["mcpServers"]["crewhall"]["env"]["CREWHALL_WORKER"], "eve");
         let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(settings).unwrap()).unwrap();
         for ev in [
             "PreToolUse",

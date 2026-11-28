@@ -63,6 +63,10 @@ pub enum Cmd {
     Stop { worker: String },
     /// Type a message into a worker's session, after waiting for its input line.
     Say { worker: String, text: String },
+    /// Answer a worker's permission prompt with yes, once (only when its screen shows one).
+    Allow { worker: String },
+    /// Answer a worker's permission prompt with no.
+    Deny { worker: String },
     /// Print the last lines of a worker's screen.
     Peek {
         worker: String,
