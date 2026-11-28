@@ -67,7 +67,8 @@ fn tick_items(ctx: &Ctx) -> Result<Vec<TickItem>> {
     let is_worker = |id: &str| r.workers.iter().any(|w| w.id == id);
     let mut out = vec![];
 
-    // Owner-only requests, then alerts; a message to "all" is listed once.
+    // Owner-only requests, then alerts; a message to "all" is listed once. The report's item does not say who the
+    // message is for, so the reader is the conductor when it sits in the conductor's unread list, else the owner.
     let mut seen: Vec<&str> = vec![];
     for kind in ["owner_only", "alert"] {
         for w in r.waiting.iter().filter(|w| w.kind == kind) {
@@ -82,7 +83,12 @@ fn tick_items(ctx: &Ctx) -> Result<Vec<TickItem>> {
                 w.text.clone()
             };
             let worker = is_worker(&w.from).then_some(w.from.as_str());
-            out.push(item(kind, w.task.as_deref(), worker, text, read_cmd(id, "owner")));
+            let reader = if conductor.iter().any(|m| m.id == id) {
+                "conductor"
+            } else {
+                "owner"
+            };
+            out.push(item(kind, w.task.as_deref(), worker, text, read_cmd(id, reader)));
         }
     }
 
@@ -877,6 +883,36 @@ mod tests {
         assert!(text.contains("worktree missing"), "{text}");
         assert!(text.contains("crewhall launch ava --task R1"), "{text}");
         assert_eq!(files(&e.ctx.crew), before, "recover wrote something");
+    }
+
+    #[test]
+    fn recover_reports_a_scratch_folder_and_a_held_gate_lock() {
+        let e = env();
+        let left = e.ctx.run_dir().join("scratch").join("20261129T100000");
+        fs::create_dir_all(&left).unwrap();
+        let text = recover_text(&e.ctx).unwrap();
+        assert!(text.contains("no open task"), "{text}");
+        assert!(
+            text.contains(&format!("git worktree remove --force {}", left.display())),
+            "{text}"
+        );
+
+        fs::create_dir_all(e.ctx.locks_dir()).unwrap();
+        let held = fs::File::create(e.ctx.locks_dir().join("gate.lock")).unwrap();
+        held.lock().unwrap();
+        let text = recover_text(&e.ctx).unwrap();
+        assert!(text.contains("a gate is running"), "{text}");
+        assert!(!text.contains("scratch folder left behind"), "{text}");
+        held.unlock().unwrap();
+    }
+
+    #[test]
+    fn an_alert_for_the_conductor_is_read_as_the_conductor() {
+        let e = env();
+        let id = post(&e, "crewhall", "conductor", MessageKind::Alert, None, "disk is full");
+        let items = tick_items(&e.ctx).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].command, format!("crewhall inbox read {id} --as conductor"));
     }
 
     /// Every path under `dir`, sorted.
