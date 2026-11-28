@@ -36,6 +36,12 @@ html,body{margin:0;background:var(--canvas)}
 .cli{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:4px;border:1px solid var(--hair2);font:500 10.5px/1 var(--monof);color:var(--muted);letter-spacing:.02em;flex:none}
 .cli.claude{color:var(--gold);border-color:var(--gold)}
 .rtag{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:4px;background:var(--wash);font:500 11px/1 var(--monof);color:var(--gold);flex:none}
+.meter{display:inline-flex;align-items:center;gap:8px;font:500 11px/16px var(--monof);color:var(--muted)}
+.track{position:relative;width:64px;height:4px;border-radius:999px;background:var(--s3);overflow:hidden;flex:none}
+.fill{position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:var(--gold)}
+.m-warn .fill{background:var(--waiting)}.m-warn .val{color:var(--waiting)}
+.m-crit .fill{background:var(--error)}.m-crit .val{color:var(--error)}
+.val{color:var(--ink)}
 .sep{color:var(--hair2)}
 .spacer{flex:1}
 /* top bar + tabs */
@@ -72,6 +78,9 @@ html,body{margin:0;background:var(--canvas)}
 .prompt:focus-within .p{color:var(--gold2)}
 .sline{display:flex;align-items:center;gap:8px;padding:0 12px;background:var(--s2);border-top:1px solid var(--hair);font:500 11px/16px var(--monof);color:var(--muted);white-space:nowrap;overflow:hidden}
 .sline .ink{color:var(--ink)}
+.sline>span{flex:none}
+.sline>.spacer{flex:1 1 0}
+.sline>.shrink{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 /* conductor page */
 .cpage{flex:1;display:flex;flex-wrap:wrap;gap:8px;align-items:stretch}
 .cterm{flex:999 1 640px;min-width:0;display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--gold);box-shadow:var(--focus);border-radius:8px;overflow:hidden;align-self:flex-start}
@@ -94,8 +103,10 @@ html,body{margin:0;background:var(--canvas)}
 .wcard .nm{display:flex;align-items:center;gap:8px;min-width:0;font:600 13px/18px var(--sans);color:var(--ink)}
 .wcard .task{grid-column:2/4;display:flex;align-items:center;gap:8px;min-width:0;font:400 12px/17px var(--monof);color:var(--muted)}
 .wcard .task .tx{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wcard .foot{grid-column:2/4;display:flex;align-items:center;gap:10px;min-width:0;font:400 11px/16px var(--monof);color:var(--faint)}
-.wcard .foot .br{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wcard .foot{grid-column:2/4;display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px;min-width:0;font:400 11px/16px var(--monof);color:var(--faint)}
+.wcard .foot>span{flex:none;white-space:nowrap}
+.wcard .foot>.spacer{flex:1 1 0}
+.wcard .foot>.br{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .seg{display:flex;flex-wrap:wrap;gap:4px;padding:3px;border-radius:7px;background:var(--s2);border:1px solid var(--hair)}
 .seg button{flex:1 1 60px;height:30px;border:0;border-radius:5px;background:transparent;color:var(--muted);font:500 12px/1 var(--monof);cursor:pointer}
 .seg button:hover{color:var(--ink)}
@@ -157,6 +168,7 @@ html,body{margin:0;background:var(--canvas)}
 .tline .lead{width:10px;height:1px;background:currentColor;opacity:.7;flex:none}
 .tline .rule{flex:1;height:1px;background:currentColor;opacity:.7}
 .ttl{display:inline-flex;align-items:center;gap:8px;min-width:0;border:0;background:transparent;padding:2px 4px;border-radius:4px;color:var(--ink);font:500 12.5px/16px var(--monof);cursor:pointer;white-space:nowrap}
+.ttl .ar{color:var(--faint);font-weight:400;overflow:hidden;text-overflow:ellipsis}
 .wp .scroll{height:232px;padding:6px 12px 10px;font:400 12.5px/19px var(--monof)}
 .wp.wide .scroll{height:180px}
 .wgrid.zoomed .wp .scroll{height:540px}
@@ -164,6 +176,18 @@ html,body{margin:0;background:var(--canvas)}
 .perm .hint{flex-basis:100%;color:var(--error)}
 .wp .prompt{height:36px;background:var(--canvas)}
 .wp .sline{height:24px}
+/* The status line holds the design's whole row where the pane is wide (zoomed, or the wide last pane); a narrow
+   pane drops "since", which its worker card still shows. */
+.wp{container-type:inline-size}
+@container (max-width:560px){.wp .sline .since{display:none}}
+/* spawn panel and sessions */
+.spawn .field{margin-bottom:10px}
+.srow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+.sesshead{margin:16px 0 4px}
+.sessions{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.sess{display:grid;grid-template-columns:20px minmax(0,1fr) auto;column-gap:10px;align-items:center;padding:7px 0;border-top:1px solid var(--hair)}
+.sess .sn{display:flex;align-items:baseline;gap:8px;min-width:0;font:600 13px/18px var(--sans);color:var(--ink)}
+.sess .sw{font:400 11px/16px var(--monof);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);display:flex;align-items:center;gap:10px;padding:10px 16px;border-radius:10px;background:var(--s3);box-shadow:var(--float);font:500 13px/18px var(--sans);color:var(--ink);z-index:5;max-width:90vw}
 /* fields (notes, decisions, inbox) */
 .field{display:flex;flex-direction:column;gap:6px;min-width:0}

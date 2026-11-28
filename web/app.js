@@ -13,7 +13,7 @@
   const MISSING = 'Not stated';
   const S = {
     tab: 'conductor', report: null, feed: [], review: null, looked: false, sendingBack: false, reason: '', gateRunning: false,
-    zoom: null, focus: null, drafts: {}, panes: {},
+    zoom: null, focus: null, drafts: {}, panes: {}, spawnCli: 'claude',
     files: [], note: null, dirty: false, hits: null,
     decisions: [], reader: 'owner', inbox: [],
   };
@@ -91,6 +91,28 @@
   }
   const badge = (st) => `<span class="badge ${st.badge}"><span class="dot ${st.cls}"></span>${esc(st.label)}</span>`;
   const cliTag = (cli) => `<span class="cli ${cli === 'claude' ? 'claude' : ''}">${esc(cli)}</span>`;
+  // The model and effort the worker was added with; "default" when its CLI picks the model.
+  const modelOf = (w) => [w.model || 'default', w.effort].filter(Boolean).join(' · ');
+  const areasOf = (w) => (w.areas || []).join(', ');
+  // The design's context meter: amber from 75 %, red from 90 %; a dash when no usage is recorded yet.
+  function meter(w, width, suffix = '') {
+    const p = w.context_pct;
+    const band = p == null ? '' : p >= 90 ? 'm-crit' : p >= 75 ? 'm-warn' : '';
+    return `<span class="meter ${band}"><span class="track" style="width: ${width}px"><span class="fill" style="width: ${p == null ? 0 : p}%"></span></span><span class="val">${p == null ? '—' : `${p}%`}</span>${suffix}</span>`;
+  }
+  // Time since the oldest open task started: "11m 5s", "2h 4m". The markup carries only the start, so it stays
+  // stable between polls; tickElapsed() writes the text every second.
+  const elapsed = (w) => (w.task_started ? `<span class="elapsed" data-start="${esc(w.task_started)}"></span>` : '');
+  function tickElapsed() {
+    const now = Date.now();
+    document.querySelectorAll('.elapsed[data-start]').forEach((el) => {
+      const t = Date.parse(el.dataset.start);
+      if (isNaN(t)) return;
+      const s = Math.max(0, Math.floor((now - t) / 1000));
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+      el.textContent = h ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+    });
+  }
 
   // Message kinds in the feed, styled like the conductor terminal lines.
   const LINE = { note: ['out', '●'], question: ['warn', '?'], proposal: ['out', '●'], assign: ['hand', '◆'], handover: ['ok', '✓'], send_back: ['warn', '!'], owner_only: ['err', '✕'], alert: ['err', '✕'] };
@@ -136,7 +158,7 @@
       question: ['q-waiting', '?', 's-waiting', 'asks', btn('Answer in Inbox', 'inbox', `data-reader="conductor"`)],
       proposal: ['q-waiting', '●', 's-waiting', 'proposes', btn('Answer in Inbox', 'inbox', `data-reader="conductor"`)],
       alert: ['q-error', '✕', 's-error', 'alert', btn('Open Inbox', 'inbox', `data-reader="owner"`)],
-      waiting: ['q-waiting', '!', 's-waiting', 'waits for you', btn('Open', 'open-worker', `data-id="${esc(w.from)}"`)],
+      waiting: ['q-waiting', '!', 's-waiting', 'waits for you', btn('Allow once', 'permission', `data-id="${esc(w.from)}" data-allow="true"`, 'primary') + btn('Deny', 'permission', `data-id="${esc(w.from)}" data-allow="false"`) + btn('Open', 'open-worker', `data-id="${esc(w.from)}"`)],
     };
     const [cls, glyph, gcls, title, actions] = kinds[w.kind] || kinds.alert;
     return `<div class="qitem ${cls}"><span class="qg ${gcls}" aria-hidden="true">${glyph}</span><span class="qt">${who}${esc(title)}</span><span class="qd">${esc(w.text)}</span><span class="qa">${actions}</span></div>`;
@@ -209,7 +231,7 @@
         <span class="nm">${esc(w.name)}${cliTag(w.cli)}</span>
         ${badge(st)}
         <span class="task">${t ? `<span class="rtag">${esc(t.id)}</span><span class="tx">${esc(t.title)}</span>` : '<span class="tx">no open task</span>'}</span>
-        <span class="foot">${t ? `<span class="br">${esc(t.branch)}</span>` : ''}${w.unread ? `<span>${w.unread} unread</span>` : ''}<span class="spacer"></span>${w.since ? `<span>since ${esc(clock(w.since))}</span>` : ''}</span>
+        <span class="foot">${meter(w, 44)}<span>${esc(modelOf(w))}</span>${areasOf(w) ? `<span class="br">${esc(areasOf(w))}</span>` : ''}<span class="spacer"></span>${elapsed(w)}${w.since ? `<span>since ${esc(clock(w.since))}</span>` : ''}</span>
       </button>`;
     }).join('') || '<p class="hint">No workers yet. Add one with crewhall crew add.</p>');
   }
@@ -260,6 +282,44 @@
     renderReview();
     renderWorkerCards();
     renderGate();
+    renderSpawn();
+  }
+
+  const CLI_HINT = {
+    claude: 'A Claude Code session in its own tmux window, worktree and branch.',
+    codex: 'OpenAI Codex CLI, run with crewhall run so its state is reported.',
+    gemini: 'Gemini CLI, run with crewhall run so its state is reported.',
+    aider: 'Aider, run with crewhall run so its state is reported.',
+  };
+  function renderSpawn() {
+    document.querySelectorAll('#sclis [data-act="cli"]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.id === S.spawnCli);
+      b.setAttribute('aria-pressed', String(b.dataset.id === S.spawnCli));
+    });
+    $('shint').textContent = CLI_HINT[S.spawnCli];
+    const name = $('sname').value.trim();
+    $('sgo').disabled = !name;
+    $('sgo').textContent = name ? `+ Spawn ${name} · ${S.spawnCli}` : '+ Spawn';
+    setHTML($('sessions'), workers().map((w, i) => {
+      const where = !w.session ? 'not running' : w.session === 'background' ? 'background' : `tmux ${w.session}`;
+      const [a, label] = w.session ? ['stop', 'Stop'] : ['launch', 'Launch'];
+      return `<li class="sess"><span class="slot c-a${(i % 8) + 1}">${i + 1}</span><span class="sn">${esc(w.name)}<span class="sw">${esc(where)}</span></span><button class="btn small" data-act="${a}" data-id="${esc(w.id)}" data-key="${a}-${esc(w.id)}" aria-label="${label} ${esc(w.name)}">${label}</button></li>`;
+    }).join(''));
+  }
+  async function spawnWorker() {
+    const name = $('sname').value.trim();
+    if (!name) return;
+    const body = { name, cli: S.spawnCli };
+    const model = $('smodel').value.trim();
+    if (model) body.model = model;
+    if ($('seffort').value) body.effort = $('seffort').value;
+    await act(async () => {
+      await post('/api/crew/add', body);
+      $('sname').value = '';
+      $('smodel').value = '';
+      $('seffort').value = '';
+      await refresh();
+    }, `${name} (${S.spawnCli}) joined the workers`);
   }
 
   // ---------- workers ----------
@@ -288,17 +348,18 @@
       const ho = !auto && waiting.find((x) => x.kind === 'handover' && x.from === w.id);
       return `<section class="wp ${n === wide ? 'wide' : ''} ${S.focus === w.id ? 'focus' : ''}" aria-label="${esc(w.name)} terminal">
         <div class="tline"><span class="lead"></span>
-          <button class="ttl" data-act="focus" data-id="${esc(w.id)}" data-key="ttl-${esc(w.id)}"><span class="c-a${(i % 8) + 1}">${i + 1}</span>${esc(w.name)}</button>
+          <button class="ttl" data-act="focus" data-id="${esc(w.id)}" data-key="ttl-${esc(w.id)}"><span class="c-a${(i % 8) + 1}">${i + 1}</span>${esc(w.name)}${areasOf(w) ? ` <span class="ar">(${esc(areasOf(w))})</span>` : ''}</button>
           ${t ? `<span class="rtag">${esc(t.id)}</span>` : ''}${cliTag(w.cli)}
           <span class="badge ${st.badge}" style="height: 20px"><span class="dot ${st.cls}"></span>${esc(st.label)}</span>
           <span class="rule"></span>
           <button class="icon" data-act="zoom" data-id="${esc(w.id)}" data-key="zoom-${esc(w.id)}" aria-label="${S.zoom ? 'Back to all workers' : `Zoom ${esc(w.name)}`}">${S.zoom ? '⤡' : '⤢'}</button>
         </div>
         <div class="scroll"><div class="lines" data-pane="${esc(w.id)}"></div></div>
+        ${w.state === 'waiting' && !auto ? `<div class="perm"><button class="btn primary small" data-act="permission" data-id="${esc(w.id)}" data-allow="true" data-key="pa-${esc(w.id)}">Allow once</button><button class="btn small" data-act="permission" data-id="${esc(w.id)}" data-allow="false" data-key="pn-${esc(w.id)}">Deny</button></div>` : ''}
         ${hard.map((x) => `<div class="perm"><p class="hint">Only you: ${esc(x.text)}. The conductor cannot run this.</p><button class="btn small" data-act="owner-only" data-id="${esc(x.message)}" data-done="true" data-key="pd-${esc(x.message)}">Done it myself</button><button class="btn small" data-act="owner-only" data-id="${esc(x.message)}" data-done="false" data-key="px-${esc(x.message)}">Decline</button></div>`).join('')}
         ${ho ? `<div class="perm"><button class="btn small" data-act="review" data-id="${esc(ho.message)}" data-key="pr-${esc(w.id)}">Review hand-over</button></div>` : ''}
         <label class="prompt"><span class="p" aria-hidden="true">›</span><input data-say="${esc(w.id)}" data-key="say-${esc(w.id)}" autocomplete="off" placeholder="Message ${esc(w.name)} directly (${esc(w.cli)})" aria-label="Message ${esc(w.name)}"></label>
-        <div class="sline"><span class="ink">${esc(w.cli)}</span><span class="sep">│</span><span class="c-a${(i % 8) + 1}" style="overflow: hidden; text-overflow: ellipsis">${esc(t ? t.branch : 'no branch')}</span><span class="sep">│</span><span>${w.unread} unread</span><span class="spacer"></span>${w.since ? `<span>since ${esc(clock(w.since))}</span>` : ''}</div>
+        <div class="sline"><span class="ink">${esc(modelOf(w))}</span><span class="sep">│</span>${areasOf(w) ? `<span class="c-a${(i % 8) + 1} shrink">${esc(areasOf(w))}</span><span class="sep">│</span>` : ''}<span class="c-a${(i % 8) + 1} shrink">${esc(t ? t.branch : 'no branch')}</span><span class="sep">│</span>${meter(w, 40, ' ctx')}<span class="spacer"></span>${elapsed(w)}${w.task_started && w.since ? '<span class="sep since">│</span>' : ''}${w.since ? `<span class="since">since ${esc(clock(w.since))}</span>` : ''}</div>
       </section>`;
     }).join('') || '<p class="hint panel">No workers yet.</p>');
     if (changed) {
@@ -449,6 +510,7 @@
     if (S.tab === 'workers') renderWorkers();
     if (S.tab === 'tracker') renderTracker();
     if (S.tab === 'inbox') renderInbox();
+    tickElapsed();
   }
 
   function show(tab) {
@@ -517,6 +579,15 @@
     'open-note': (b) => act(() => openNote(b.dataset.path)),
     confirm: (b) => act(async () => { await post('/api/decisions/confirm', { id: b.dataset.id }); await loadDecisions(); }, `${b.dataset.id} confirmed`),
     reader: (b) => { S.reader = b.dataset.id; act(loadInbox); },
+    permission: (b) => {
+      const allow = b.dataset.allow === 'true';
+      const who = nameOf(b.dataset.id);
+      act(async () => { await post('/api/permission', { worker: b.dataset.id, allow }); await refresh(); }, allow ? `Allowed once for ${who}` : `Denied ${who}’s request`);
+    },
+    cli: (b) => { S.spawnCli = b.dataset.id; renderSpawn(); },
+    spawn: () => spawnWorker(),
+    launch: (b) => act(async () => { await post('/api/launch', { worker: b.dataset.id }); await refresh(); }, `Launched ${nameOf(b.dataset.id)}`),
+    stop: (b) => act(async () => { await post('/api/stop', { worker: b.dataset.id }); await refresh(); }, `Stopped ${nameOf(b.dataset.id)}`),
     'mark-read': (b) => act(async () => { await post('/api/inbox/read', { id: b.dataset.id, reader: S.reader }); await loadInbox(); await refresh(); }),
   };
 
@@ -550,6 +621,7 @@
     if (t.dataset.say) S.drafts[t.dataset.say] = t.value;
     if (t.id === 'ntext') { S.dirty = true; $('ndirty').hidden = false; }
     if (t.id === 'nsearch' && !t.value) search('');
+    if (t.id === 'sname') renderSpawn();
   });
 
   document.addEventListener('keydown', (e) => {
@@ -575,6 +647,8 @@
     } else if (t.id === 'nsearch') {
       e.preventDefault();
       act(() => search(t.value));
+    } else if (t.id === 'sname') {
+      spawnWorker();
     } else if (t.id === 'reason') {
       ACTIONS['send-back']();
     }
@@ -609,4 +683,5 @@
   refresh().then(noteFromHash);
   setInterval(refresh, 3000);
   setInterval(pollPanes, 2000);
+  setInterval(tickElapsed, 1000);
 })();
