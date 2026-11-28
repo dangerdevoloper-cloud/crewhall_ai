@@ -1,14 +1,539 @@
 //! `crewhall gate` and `crewhall merge`. Owner: Ben.
+//!
+//! The gate merges the given task branches onto main in a detached scratch worktree, runs the steps of
+//! `crew/gate.toml` there and records one structured result. Green comes only from exit codes. `merge` moves
+//! main to that merged result only while main and every branch tip are still where the gate saw them.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use std::fs::{self, File};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::cli::GateArgs;
-use crate::ctx::Ctx;
+use crate::core;
+use crate::ctx::{Ctx, now};
+use crate::git;
+use crate::model::{BranchTip, GateConfig, GateResult, GateStep, Message, MessageKind, StepResult, Task, TaskState};
+use crate::store;
 
-pub fn gate(_ctx: &Ctx, _a: &GateArgs) -> Result<()> {
-    bail!("not built yet: gate")
+pub fn gate(ctx: &Ctx, a: &GateArgs) -> Result<()> {
+    let r = run_gate(ctx, &a.tasks)?;
+    for s in &r.steps {
+        println!("{}", step_line(s));
+    }
+    match red_reason(&r) {
+        None => {
+            println!("GREEN");
+            Ok(())
+        }
+        Some(why) => {
+            println!("RED: {why}");
+            bail!("gate {} is red", r.id)
+        }
+    }
 }
 
-pub fn merge(_ctx: &Ctx) -> Result<()> {
-    bail!("not built yet: merge")
+pub fn merge(ctx: &Ctx) -> Result<()> {
+    let root = &ctx.root;
+    let Some(r) = store::read_json::<Option<GateResult>>(&ctx.gates_dir().join("latest.json"))? else {
+        bail!("no gate result yet: run `crewhall gate` first");
+    };
+    if !r.green {
+        bail!("the last gate {} is not green: fix it and run the gate again", r.id);
+    }
+    let Some(merged) = r.merged.as_deref() else {
+        bail!("the last gate {} has no merged sha: run the gate again", r.id);
+    };
+    let main = git::main_branch(root)?;
+    if git::sha(root, &format!("refs/heads/{main}"))? != r.base {
+        bail!("{main} moved; run the gate again");
+    }
+    for t in &r.tips {
+        if git::sha(root, &format!("refs/heads/{}", t.branch)).ok().as_deref() != Some(t.sha.as_str()) {
+            bail!("{} moved since the gate ({}): run the gate again", t.task, t.branch);
+        }
+    }
+
+    let head = git::run(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    if head.as_deref() == Some(main.as_str()) {
+        git::run(root, &["merge", "--ff-only", merged])?;
+    } else {
+        git::run(root, &["update-ref", &format!("refs/heads/{main}"), merged, &r.base])?;
+    }
+    if git::run(root, &["remote"])?.lines().any(|l| l == "origin") {
+        git::run(root, &["push", "origin", &format!("{merged}:refs/heads/{main}")])?;
+    }
+
+    let short = &merged[..merged.len().min(7)];
+    let closed: Vec<Task> = core::update_tasks(ctx, |tasks| {
+        let mut out = vec![];
+        for tip in &r.tips {
+            let t = core::find_task(tasks, &tip.task)?;
+            t.state = TaskState::Merged;
+            t.sha = Some(merged.to_string());
+            t.updated = now();
+            out.push(t.clone());
+        }
+        Ok(out)
+    })?;
+    for t in &closed {
+        core::post(
+            ctx,
+            Message {
+                id: String::new(),
+                from: "conductor".into(),
+                to: t.worker.clone(),
+                kind: MessageKind::Note,
+                task: Some(t.id.clone()),
+                body: format!("{} merged into {main} at {short}", t.id),
+                handover: None,
+                created: String::new(),
+                read_by: vec![],
+            },
+        )?;
+        println!("{} closed · {short}", t.id);
+    }
+    Ok(())
+}
+
+/// Take the gate lock, run the gate and write `<id>.json` and `latest.json`, green or red.
+fn run_gate(ctx: &Ctx, ids: &[String]) -> Result<GateResult> {
+    let config: GateConfig = store::read_toml(&ctx.gate_file())?;
+    if config.steps.is_empty() {
+        bail!("no steps in {}: add [[step]] tables", ctx.gate_file().display());
+    }
+    let tasks = pick_tasks(ctx, ids)?;
+    let held = store::try_with_lock(&ctx.locks_dir().join("gate.lock"), || {
+        let root = &ctx.root;
+        let main = git::main_branch(root)?;
+        let base = git::sha(root, &format!("refs/heads/{main}"))?;
+        let mut tips = vec![];
+        for t in &tasks {
+            tips.push(BranchTip {
+                task: t.id.clone(),
+                branch: t.branch.clone(),
+                sha: git::sha(root, &format!("refs/heads/{}", t.branch))?,
+            });
+        }
+        let id = next_gate_id(ctx);
+        let started = now();
+        let scratch = ctx.run_dir().join("scratch").join(&id);
+        git::worktree_add_detached(root, &scratch, &base)?;
+        let outcome = merge_and_test(ctx, &id, &scratch, &tips, &config.steps);
+        let removed = git::worktree_remove(root, &scratch);
+        let (merged, steps, error) = outcome?;
+        removed?;
+        let green = error.is_none() && steps.iter().all(|s| s.passed);
+        let r = GateResult {
+            id,
+            started,
+            finished: now(),
+            base,
+            tips,
+            merged,
+            steps,
+            green,
+            error,
+        };
+        store::write_json(&ctx.gates_dir().join(format!("{}.json", r.id)), &r)?;
+        store::write_json(&ctx.gates_dir().join("latest.json"), &r)?;
+        Ok(r)
+    })?;
+    held.context("another gate is running")
+}
+
+/// The ids given (in that order), else every Accepted task.
+fn pick_tasks(ctx: &Ctx, ids: &[String]) -> Result<Vec<Task>> {
+    let mut all = core::load_tasks(ctx)?;
+    let picked: Vec<Task> = if ids.is_empty() {
+        all.tasks
+            .into_iter()
+            .filter(|t| t.state == TaskState::Accepted)
+            .collect()
+    } else {
+        ids.iter()
+            .map(|id| core::find_task(&mut all, id).map(|t| t.clone()))
+            .collect::<Result<_>>()?
+    };
+    if picked.is_empty() {
+        bail!("no accepted task to gate");
+    }
+    Ok(picked)
+}
+
+/// A time stamp, with a counter when an earlier gate already used it.
+fn next_gate_id(ctx: &Ctx) -> String {
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string();
+    let mut id = stamp.clone();
+    let mut n = 2;
+    while ctx.gates_dir().join(format!("{id}.json")).exists() {
+        id = format!("{stamp}-{n:02}");
+        n += 1;
+    }
+    id
+}
+
+/// The merged sha (None on a conflict), the step results, and the conflict message.
+type Outcome = (Option<String>, Vec<StepResult>, Option<String>);
+
+/// Merge every branch into the scratch worktree, then run the steps. A conflict runs no step.
+fn merge_and_test(ctx: &Ctx, id: &str, scratch: &Path, tips: &[BranchTip], steps: &[GateStep]) -> Result<Outcome> {
+    for t in tips {
+        if !git::ok(scratch, &["merge", "--no-ff", "--no-edit", &t.sha]) {
+            let files = git::run(scratch, &["diff", "--name-only", "--diff-filter=U"])?;
+            git::run(scratch, &["merge", "--abort"])?;
+            let files = files.lines().collect::<Vec<_>>().join(", ");
+            let why = format!("merge conflict on {} ({}) in: {files}", t.branch, t.task);
+            return Ok((None, steps.iter().map(not_run).collect(), Some(why)));
+        }
+    }
+    let merged = git::sha(scratch, "HEAD")?;
+    let logs = ctx.gates_dir().join(id);
+    fs::create_dir_all(&logs)?;
+    let mut out: Vec<StepResult> = vec![];
+    for s in steps {
+        if out.last().is_some_and(|r| !r.passed) {
+            out.push(not_run(s));
+        } else {
+            out.push(run_step(scratch, &logs.join(format!("{}.log", s.name)), s)?);
+        }
+    }
+    Ok((Some(merged), out, None))
+}
+
+fn not_run(s: &GateStep) -> StepResult {
+    StepResult {
+        name: s.name.clone(),
+        run: s.run.clone(),
+        exit_code: None,
+        passed: false,
+        duration_ms: 0,
+        log: String::new(),
+    }
+}
+
+/// `sh -c <run>` in its own process group, output to `log`; the whole group is killed at the timeout.
+fn run_step(dir: &Path, log: &Path, s: &GateStep) -> Result<StepResult> {
+    let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    let start = Instant::now();
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(&s.run)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("starting step {}", s.name))?;
+    let deadline = start + Duration::from_secs(s.timeout_secs);
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if Instant::now() >= deadline {
+            // The exact process group of this step, never a name pattern.
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .stderr(Stdio::null())
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let exit_code = status.and_then(|st| st.code());
+    Ok(StepResult {
+        name: s.name.clone(),
+        run: s.run.clone(),
+        exit_code,
+        passed: exit_code == Some(0),
+        duration_ms: start.elapsed().as_millis(),
+        log: log.to_string_lossy().into_owned(),
+    })
+}
+
+/// `✓ build 3.2s`, `✕ test 10.1s  log: <path>` or `· lint not run`.
+fn step_line(s: &StepResult) -> String {
+    let secs = s.duration_ms as f64 / 1000.0;
+    if s.passed {
+        format!("✓ {} {secs:.1}s", s.name)
+    } else if s.log.is_empty() {
+        format!("· {} not run", s.name)
+    } else {
+        format!("✕ {} {secs:.1}s  log: {}", s.name, s.log)
+    }
+}
+
+fn red_reason(r: &GateResult) -> Option<String> {
+    if r.green {
+        return None;
+    }
+    if let Some(e) = &r.error {
+        return Some(e.clone());
+    }
+    Some(match r.steps.iter().find(|s| !s.passed) {
+        Some(StepResult {
+            name,
+            exit_code: Some(code),
+            ..
+        }) => format!("{name} exited {code}"),
+        Some(s) => format!("{} was killed (timeout or signal)", s.name),
+        None => "not green".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::testing::{Env, env};
+    use crate::core::{load_tasks, messages_for, update_tasks};
+    use crate::ctx::now;
+    use crate::git::{self, testing::commit_file};
+    use crate::model::{GateResult, Task, TaskState};
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A task in state Accepted on a new branch from main with one commit of `file`.
+    fn accepted(e: &Env, id: &str, file: &str, body: &str) -> PathBuf {
+        let branch = format!("feat/{}", id.to_lowercase());
+        let wt = e.ctx.worktrees_dir().join(format!("w-{id}"));
+        git::worktree_add(&e.ctx.root, &wt, &branch, "main").unwrap();
+        commit_file(&wt, file, body);
+        update_tasks(&e.ctx, |t| {
+            t.tasks.push(Task {
+                id: id.into(),
+                title: format!("task {id}"),
+                worker: format!("w-{}", id.to_lowercase()),
+                branch: branch.clone(),
+                worktree: wt.to_string_lossy().into_owned(),
+                brief: format!("crew/briefs/{id}.md"),
+                state: TaskState::Accepted,
+                sha: None,
+                created: now(),
+                updated: now(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        wt
+    }
+
+    fn steps(e: &Env, toml: &str) {
+        fs::write(e.ctx.gate_file(), toml).unwrap();
+    }
+
+    fn latest(e: &Env) -> GateResult {
+        serde_json::from_str(&fs::read_to_string(e.ctx.gates_dir().join("latest.json")).unwrap()).unwrap()
+    }
+
+    fn gate_all(e: &Env) -> Result<()> {
+        gate(&e.ctx, &GateArgs { tasks: vec![] })
+    }
+
+    fn scratch_is_empty(e: &Env) -> bool {
+        let d = e.ctx.run_dir().join("scratch");
+        !d.exists() || fs::read_dir(d).unwrap().next().is_none()
+    }
+
+    const TRUE_STEPS: &str = r#"
+[[step]]
+name = "build"
+run = "test -f a.txt && test -f b.txt"
+
+[[step]]
+name = "test"
+run = "true"
+"#;
+
+    #[test]
+    fn two_green_branches_merge_into_main() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        accepted(&e, "R2", "b.txt", "b\n");
+        steps(&e, TRUE_STEPS);
+        let base = git::sha(&e.ctx.root, "main").unwrap();
+
+        gate_all(&e).unwrap();
+        let r = latest(&e);
+        assert!(r.green);
+        assert_eq!(r.base, base);
+        assert_eq!(r.tips.len(), 2);
+        assert!(r.steps.iter().all(|s| s.passed && s.exit_code == Some(0)));
+        assert!(e.ctx.gates_dir().join(format!("{}.json", r.id)).exists());
+        assert!(PathBuf::from(&r.steps[0].log).exists());
+        assert!(scratch_is_empty(&e));
+        let merged = r.merged.clone().unwrap();
+
+        merge(&e.ctx).unwrap();
+        assert_eq!(git::sha(&e.ctx.root, "main").unwrap(), merged);
+        assert!(e.ctx.root.join("a.txt").exists() && e.ctx.root.join("b.txt").exists());
+        let tasks = load_tasks(&e.ctx).unwrap();
+        for t in &tasks.tasks {
+            assert_eq!(t.state, TaskState::Merged);
+            assert_eq!(t.sha.as_deref(), Some(merged.as_str()));
+            assert_eq!(messages_for(&e.ctx, &t.worker, true).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_failing_step_is_red_and_blocks_the_merge() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        steps(
+            &e,
+            "[[step]]\nname = \"check\"\nrun = \"false\"\n\n[[step]]\nname = \"later\"\nrun = \"true\"\n",
+        );
+        let base = git::sha(&e.ctx.root, "main").unwrap();
+
+        assert!(gate_all(&e).is_err());
+        let r = latest(&e);
+        assert!(!r.green);
+        assert_eq!(r.steps[0].exit_code, Some(1));
+        assert!(!r.steps[0].passed);
+        assert_eq!(r.steps[1].exit_code, None);
+        assert!(!r.steps[1].passed);
+        assert!(scratch_is_empty(&e));
+
+        let err = merge(&e.ctx).unwrap_err().to_string();
+        assert!(err.contains("not green"), "{err}");
+        assert_eq!(git::sha(&e.ctx.root, "main").unwrap(), base);
+    }
+
+    #[test]
+    fn a_conflict_is_red_naming_the_branch_and_runs_no_step() {
+        let e = env();
+        accepted(&e, "R1", "README.md", "one\n");
+        accepted(&e, "R2", "README.md", "two\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+
+        assert!(gate_all(&e).is_err());
+        let r = latest(&e);
+        assert!(!r.green);
+        assert_eq!(r.merged, None);
+        let why = r.error.unwrap();
+        assert!(why.contains("feat/r2") && why.contains("README.md"), "{why}");
+        assert!(r.steps.iter().all(|s| s.exit_code.is_none() && !s.passed));
+        assert!(!e.ctx.gates_dir().join(&r.id).join("build.log").exists());
+        assert!(scratch_is_empty(&e));
+    }
+
+    #[test]
+    fn a_branch_that_moved_after_the_gate_is_refused() {
+        let e = env();
+        let wt = accepted(&e, "R1", "a.txt", "a\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        gate_all(&e).unwrap();
+        commit_file(&wt, "late.txt", "late\n");
+
+        let err = merge(&e.ctx).unwrap_err().to_string();
+        assert!(err.contains("R1 moved since the gate"), "{err}");
+    }
+
+    #[test]
+    fn main_that_moved_after_the_gate_is_refused() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        gate_all(&e).unwrap();
+        commit_file(&e.ctx.root, "main.txt", "m\n");
+
+        let err = merge(&e.ctx).unwrap_err().to_string();
+        assert!(err.contains("main moved"), "{err}");
+    }
+
+    #[test]
+    fn a_held_lock_fails_at_once() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        fs::create_dir_all(e.ctx.locks_dir()).unwrap();
+        let held = fs::File::create(e.ctx.locks_dir().join("gate.lock")).unwrap();
+        held.lock().unwrap();
+
+        let err = gate_all(&e).unwrap_err().to_string();
+        assert!(err.contains("another gate is running"), "{err}");
+        assert!(!e.ctx.gates_dir().join("latest.json").exists());
+        held.unlock().unwrap();
+    }
+
+    #[test]
+    fn a_step_over_its_timeout_is_killed_with_its_children() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        let pid_file = e.ctx.root.parent().unwrap().join("child.pid");
+        let run = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        steps(
+            &e,
+            &format!("[[step]]\nname = \"slow\"\nrun = \"{run}\"\ntimeout_secs = 1\n"),
+        );
+
+        assert!(gate_all(&e).is_err());
+        let r = latest(&e);
+        assert_eq!(r.steps[0].exit_code, None);
+        assert!(!r.steps[0].passed);
+        assert!(r.steps[0].duration_ms < 10_000);
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(gone(&pid), "the step's child {pid} is still running");
+        assert!(scratch_is_empty(&e));
+    }
+
+    /// True once the process has exited (no /proc entry, or a zombie awaiting its reaper), within 3 s.
+    fn gone(pid: &str) -> bool {
+        for _ in 0..60 {
+            match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => return true,
+                Ok(s) if s.split(' ').nth(2) == Some("Z") => return true,
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn merge_pushes_main_to_an_origin_remote() {
+        let e = env();
+        let bare = e.ctx.root.parent().unwrap().join("origin.git");
+        git::run(&e.ctx.root, &["clone", "-q", "--bare", ".", &bare.to_string_lossy()]).unwrap();
+        git::run(&e.ctx.root, &["remote", "add", "origin", &bare.to_string_lossy()]).unwrap();
+        accepted(&e, "R1", "a.txt", "a\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        gate_all(&e).unwrap();
+
+        merge(&e.ctx).unwrap();
+        let merged = latest(&e).merged.unwrap();
+        assert_eq!(git::sha(&bare, "refs/heads/main").unwrap(), merged);
+    }
+
+    #[test]
+    fn merge_moves_the_ref_when_main_is_not_checked_out() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        gate_all(&e).unwrap();
+        git::run(&e.ctx.root, &["checkout", "-q", "--detach"]).unwrap();
+
+        merge(&e.ctx).unwrap();
+        assert_eq!(git::sha(&e.ctx.root, "main").unwrap(), latest(&e).merged.unwrap());
+    }
+
+    #[test]
+    fn gate_refuses_without_steps_or_tasks() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        let err = gate_all(&e).unwrap_err().to_string();
+        assert!(err.contains("no steps"), "{err}");
+
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        update_tasks(&e.ctx, |t| {
+            t.tasks[0].state = TaskState::Running;
+            Ok(())
+        })
+        .unwrap();
+        let err = gate_all(&e).unwrap_err().to_string();
+        assert!(err.contains("no accepted task"), "{err}");
+    }
 }
