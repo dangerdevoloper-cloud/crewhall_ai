@@ -94,6 +94,14 @@ fn classify_at(cmd: &str, depth: usize) -> Option<OwnerOnly> {
         return Some(OwnerOnly::Delete);
     };
     for c in &cmds {
+        if c.arith {
+            // Variables here are numbers, not programs; a word that names a program is still judged.
+            let words: Vec<String> = c.words.iter().skip_while(|w| is_unknown_program(w)).cloned().collect();
+            if let Some(k) = classify_words(&words, depth) {
+                return Some(k);
+            }
+            continue;
+        }
         if c.redirects.iter().any(|(_, t)| names_credential(t)) {
             return Some(OwnerOnly::Credentials);
         }
@@ -443,7 +451,7 @@ pub fn write_targets(cmd: &str) -> Vec<Written> {
         return vec![];
     };
     let mut out = vec![];
-    for c in &cmds {
+    for c in cmds.iter().filter(|c| !c.arith) {
         out.extend(c.redirects.iter().filter(|(d, _)| *d == '>').map(|(_, t)| plain(t)));
         let Some(start) = c
             .words
@@ -533,12 +541,13 @@ fn copy_targets(args: &[String]) -> Vec<Written> {
 // ---------- the shell lexer ----------
 
 /// One simple command: its words with quotes removed, the heredoc bodies fed to it, and its redirections as
-/// (`<` or `>`, target).
+/// (`<` or `>`, target). `arith` marks the inside of `$(( … ))` or `(( … ))`: numbers and variables, not a command.
 #[derive(Debug, Default)]
 struct Simple {
     words: Vec<String>,
     heredocs: Vec<String>,
     redirects: Vec<(char, String)>,
+    arith: bool,
 }
 
 /// Split a command line into simple commands. `None` when it nests deeper than `MAX_DEPTH`.
@@ -550,6 +559,7 @@ fn lex(cmd: &str, depth: usize) -> Option<Vec<Simple>> {
         too_deep: false,
         herestring: false,
         redirect: None,
+        arith: false,
     };
     lx.list(false, depth);
     if lx.too_deep {
@@ -573,6 +583,8 @@ struct Lexer {
     herestring: bool,
     /// Set after `<`, `>` (direction) and whether it was `<&` / `>&`: the next word is the redirection target.
     redirect: Option<(char, bool)>,
+    /// Inside arithmetic: new simple commands are marked `arith`.
+    arith: bool,
 }
 
 impl Lexer {
@@ -582,7 +594,10 @@ impl Lexer {
 
     fn new_cmd(&mut self) -> usize {
         self.redirect = None;
-        self.out.push(Simple::default());
+        self.out.push(Simple {
+            arith: self.arith,
+            ..Simple::default()
+        });
         self.out.len() - 1
     }
 
@@ -640,6 +655,10 @@ impl Lexer {
                     self.end_word(cur, &mut word);
                     cur = self.new_cmd();
                 }
+                '(' if word.is_none() && self.peek(1) == Some('(') => {
+                    self.i += 2;
+                    self.arithmetic(depth);
+                }
                 '(' => {
                     self.i += 1;
                     self.end_word(cur, &mut word);
@@ -688,9 +707,14 @@ impl Lexer {
                     self.double_quoted(&mut w, depth);
                     word = Some(w);
                 }
+                '$' if self.peek(1) == Some('(') && self.peek(2) == Some('(') => {
+                    self.i += 3;
+                    self.arithmetic(depth);
+                    word.get_or_insert_with(String::new).push(MARK);
+                }
                 '$' if self.peek(1) == Some('(') => {
                     self.i += 2;
-                    self.list(true, depth + 1);
+                    self.substitution(depth);
                     word.get_or_insert_with(String::new).push(MARK);
                 }
                 '`' => {
@@ -767,9 +791,14 @@ impl Lexer {
                         }
                     }
                 }
+                '$' if self.peek(1) == Some('(') && self.peek(2) == Some('(') => {
+                    self.i += 3;
+                    self.arithmetic(depth);
+                    w.push(MARK);
+                }
                 '$' if self.peek(1) == Some('(') => {
                     self.i += 2;
-                    self.list(true, depth + 1);
+                    self.substitution(depth);
                     w.push(MARK);
                 }
                 '`' => {
@@ -782,6 +811,23 @@ impl Lexer {
                     w.push(c);
                 }
             }
+        }
+    }
+
+    /// A `$(` command substitution up to its `)`: a command even inside arithmetic.
+    fn substitution(&mut self, depth: usize) {
+        let outer = std::mem::replace(&mut self.arith, false);
+        self.list(true, depth + 1);
+        self.arith = outer;
+    }
+
+    /// Arithmetic up to its `))`. Its words are marked `arith`; substitutions inside it are still commands.
+    fn arithmetic(&mut self, depth: usize) {
+        let outer = std::mem::replace(&mut self.arith, true);
+        self.list(true, depth + 1);
+        self.arith = outer;
+        if self.peek(0) == Some(')') {
+            self.i += 1;
         }
     }
 
@@ -1245,6 +1291,30 @@ mod tests {
         ] {
             assert_eq!(classify_command(c), None, "{c:?} should be allowed");
         }
+    }
+
+    #[test]
+    fn arithmetic_is_data_but_a_command_inside_it_is_judged() {
+        for c in [
+            "echo $(( $(date +%s) - START ))",
+            "i=$(( $i + 1 ))",
+            "echo \"$(( $i * 2 ))\"",
+            "echo $(($n*2))",
+            "if (( $n > 0 )); then echo y; fi",
+            "echo $(( (a + b) * 2 ))",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+            assert_eq!(write_targets(c), vec![], "{c:?} writes nothing");
+        }
+        check(
+            Delete,
+            &[
+                "echo $(( $(rm -rf x) + 1 ))",
+                "x=$((rm -rf x))",
+                "(( $(rm x) ))",
+                "echo $(( 1 )) && $CMD",
+            ],
+        );
     }
 
     fn file(path: &str) -> Written {
