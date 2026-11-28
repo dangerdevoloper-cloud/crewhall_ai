@@ -1,8 +1,9 @@
 //! `crewhall gate` and `crewhall merge`. Owner: Ben.
 //!
 //! The gate merges the given task branches onto main in a detached scratch worktree, runs the steps of
-//! `crew/gate.toml` there and records one structured result. Green comes only from exit codes. `merge` moves
-//! main to that merged result only while main and every branch tip are still where the gate saw them.
+//! `crew/gate.toml` there and records one structured result. Each branch enters at the sha its task was handed
+//! over at, never at the branch tip. Green comes only from exit codes. `merge` moves main to that merged result
+//! only while main is still where the gate saw it and every gated task is still accepted at the gated sha.
 
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
@@ -11,15 +12,22 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::claims;
 use crate::cli::GateArgs;
 use crate::core;
 use crate::ctx::{Ctx, now};
 use crate::git;
 use crate::model::{BranchTip, GateConfig, GateResult, GateStep, Message, MessageKind, StepResult, Task, TaskState};
 use crate::store;
+use crate::tasks::state_name;
 
 pub fn gate(ctx: &Ctx, a: &GateArgs) -> Result<()> {
-    let r = run_gate(ctx, &a.tasks)?;
+    refuse_if_frozen(ctx)?;
+    let tasks = pick_tasks(ctx, &a.tasks)?;
+    for line in newer_commits(ctx, &tasks) {
+        println!("{line}");
+    }
+    let r = run_on(ctx, &tasks, "latest.json")?;
     for s in &r.steps {
         println!("{}", step_line(s));
     }
@@ -51,9 +59,14 @@ pub fn merge(ctx: &Ctx) -> Result<()> {
     if git::sha(root, &format!("refs/heads/{main}"))? != r.base {
         bail!("{main} moved; run the gate again");
     }
-    for t in &r.tips {
-        if git::sha(root, &format!("refs/heads/{}", t.branch)).ok().as_deref() != Some(t.sha.as_str()) {
-            bail!("{} moved since the gate ({}): run the gate again", t.task, t.branch);
+    let mut tasks = core::load_tasks(ctx)?;
+    for tip in &r.tips {
+        let t = core::find_task(&mut tasks, &tip.task)?;
+        if t.state != TaskState::Accepted {
+            bail!("{} was {} since the gate", t.id, state_name(t.state));
+        }
+        if t.sha.as_deref() != Some(tip.sha.as_str()) {
+            bail!("{} was handed over again since the gate: run the gate again", t.id);
         }
     }
 
@@ -81,6 +94,7 @@ pub fn merge(ctx: &Ctx) -> Result<()> {
         Ok(out)
     })?;
     for t in &closed {
+        claims::release_task(ctx, &t.id, &t.worker)?;
         core::post(
             ctx,
             Message {
@@ -98,13 +112,6 @@ pub fn merge(ctx: &Ctx) -> Result<()> {
         println!("{} closed · {short}", t.id);
     }
     Ok(())
-}
-
-/// Take the gate lock, run the gate and write `<id>.json` and `latest.json`, green or red.
-fn run_gate(ctx: &Ctx, ids: &[String]) -> Result<GateResult> {
-    refuse_if_frozen(ctx)?;
-    let tasks = pick_tasks(ctx, ids)?;
-    run_on(ctx, &tasks, "latest.json")
 }
 
 /// Run the gate steps on main itself, with no branch merged (D14.1). The result goes to `main-latest.json`, so
@@ -126,6 +133,7 @@ fn refuse_if_frozen(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Take the gate lock, run the gate and write `<id>.json` and `latest`, green or red.
 fn run_on(ctx: &Ctx, tasks: &[Task], latest: &str) -> Result<GateResult> {
     let config: GateConfig = store::read_toml(&ctx.gate_file())?;
     if config.steps.is_empty() {
@@ -135,20 +143,34 @@ fn run_on(ctx: &Ctx, tasks: &[Task], latest: &str) -> Result<GateResult> {
         let root = &ctx.root;
         let main = git::main_branch(root)?;
         let base = git::sha(root, &format!("refs/heads/{main}"))?;
-        let mut tips = vec![];
-        for t in tasks {
-            tips.push(BranchTip {
+        // The reviewed sha, not the branch tip: a commit after the hand-over is never merged unreviewed.
+        let tips: Vec<BranchTip> = tasks
+            .iter()
+            .map(|t| BranchTip {
                 task: t.id.clone(),
                 branch: t.branch.clone(),
-                sha: git::sha(root, &format!("refs/heads/{}", t.branch))?,
-            });
-        }
+                sha: t.sha.clone().unwrap_or_default(),
+            })
+            .collect();
         let id = next_gate_id(ctx);
         let started = now();
-        let scratch = ctx.run_dir().join("scratch").join(&id);
-        git::worktree_add_detached(root, &scratch, &base)?;
-        let outcome = merge_and_test(ctx, &id, &scratch, &tips, &config.steps);
-        let removed = git::worktree_remove(root, &scratch);
+        let unrecorded: Vec<&str> = tasks
+            .iter()
+            .filter(|t| t.sha.is_none())
+            .map(|t| t.id.as_str())
+            .collect();
+        let (outcome, removed) = if unrecorded.is_empty() {
+            let scratch = ctx.run_dir().join("scratch").join(&id);
+            git::worktree_add_detached(root, &scratch, &base)?;
+            let outcome = merge_and_test(ctx, &id, &scratch, &tips, &config.steps);
+            (outcome, git::worktree_remove(root, &scratch))
+        } else {
+            let why = format!("{} has no handed-over sha: hand it over first", unrecorded.join(", "));
+            (
+                Ok((None, config.steps.iter().map(not_run).collect(), Some(why))),
+                Ok(()),
+            )
+        };
         let (merged, steps, error) = outcome?;
         let green = error.is_none() && steps.iter().all(|s| s.passed);
         let r = GateResult {
@@ -170,7 +192,7 @@ fn run_on(ctx: &Ctx, tasks: &[Task], latest: &str) -> Result<GateResult> {
     held.context("another gate is running")
 }
 
-/// The ids given (in that order), else every Accepted task.
+/// The ids given (in that order, each Accepted), else every Accepted task.
 fn pick_tasks(ctx: &Ctx, ids: &[String]) -> Result<Vec<Task>> {
     let mut all = core::load_tasks(ctx)?;
     let picked: Vec<Task> = if ids.is_empty() {
@@ -179,14 +201,41 @@ fn pick_tasks(ctx: &Ctx, ids: &[String]) -> Result<Vec<Task>> {
             .filter(|t| t.state == TaskState::Accepted)
             .collect()
     } else {
-        ids.iter()
-            .map(|id| core::find_task(&mut all, id).map(|t| t.clone()))
-            .collect::<Result<_>>()?
+        let mut picked = vec![];
+        for id in ids {
+            let t = core::find_task(&mut all, id)?;
+            if t.state != TaskState::Accepted {
+                bail!(
+                    "{} is {}; only an accepted task can be gated",
+                    t.id,
+                    state_name(t.state)
+                );
+            }
+            picked.push(t.clone());
+        }
+        picked
     };
     if picked.is_empty() {
         bail!("no accepted task to gate");
     }
     Ok(picked)
+}
+
+/// One line per task whose branch has moved past the sha it was handed over at.
+fn newer_commits(ctx: &Ctx, tasks: &[Task]) -> Vec<String> {
+    tasks
+        .iter()
+        .filter(|t| {
+            let tip = git::sha(&ctx.root, &format!("refs/heads/{}", t.branch));
+            t.sha.is_some() && tip.is_ok_and(|tip| Some(tip) != t.sha)
+        })
+        .map(|t| {
+            format!(
+                "{} has newer commits than its hand-over; gating the handed-over sha",
+                t.id
+            )
+        })
+        .collect()
 }
 
 /// A time stamp, with a counter when an earlier gate already used it.
@@ -346,12 +395,12 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    /// A task in state Accepted on a new branch from main with one commit of `file`.
+    /// A task in state Accepted on a new branch from main with one commit of `file`, handed over at that commit.
     fn accepted(e: &Env, id: &str, file: &str, body: &str) -> PathBuf {
         let branch = format!("feat/{}", id.to_lowercase());
         let wt = e.ctx.worktrees_dir().join(format!("w-{id}"));
         git::worktree_add(&e.ctx.root, &wt, &branch, "main").unwrap();
-        commit_file(&wt, file, body);
+        let sha = commit_file(&wt, file, body);
         update_tasks(&e.ctx, |t| {
             t.tasks.push(Task {
                 id: id.into(),
@@ -361,7 +410,7 @@ mod tests {
                 worktree: wt.to_string_lossy().into_owned(),
                 brief: format!("crew/briefs/{id}.md"),
                 state: TaskState::Accepted,
-                sha: None,
+                sha: Some(sha),
                 created: now(),
                 updated: now(),
             });
@@ -494,16 +543,157 @@ run = "true"
         assert!(scratch_is_empty(&e));
     }
 
+    /// Send R1 back, hand it over again at `sha` and accept it, through the real lifecycle.
+    fn handed_over_again(e: &Env, sha: &str) {
+        let back = crate::cli::SendBackArgs {
+            task: "R1".into(),
+            reason: "again".into(),
+        };
+        crate::tasks::send_back(&e.ctx, &back).unwrap();
+        let h = crate::cli::HandoverArgs {
+            task: "R1".into(),
+            from: "w-r1".into(),
+            sha: sha.into(),
+            what: "w".into(),
+            ran: "r".into(),
+            not_run: "nothing".into(),
+            found: "f".into(),
+            shared: "s".into(),
+            screens: "none".into(),
+        };
+        crate::tasks::handover_quiet(&e.ctx, &h).unwrap();
+        crate::tasks::accept(&e.ctx, &crate::cli::TaskRef { task: "R1".into() }).unwrap();
+    }
+
     #[test]
-    fn a_branch_that_moved_after_the_gate_is_refused() {
+    fn a_task_handed_over_again_after_the_gate_is_refused() {
         let e = env();
         let wt = accepted(&e, "R1", "a.txt", "a\n");
         steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
         gate_all(&e).unwrap();
-        commit_file(&wt, "late.txt", "late\n");
+        let base = git::sha(&e.ctx.root, "main").unwrap();
+        let late = commit_file(&wt, "late.txt", "late\n");
+        handed_over_again(&e, &late);
 
         let err = merge(&e.ctx).unwrap_err().to_string();
-        assert!(err.contains("R1 moved since the gate"), "{err}");
+        assert!(err.contains("R1 was handed over again since the gate"), "{err}");
+        assert_eq!(git::sha(&e.ctx.root, "main").unwrap(), base);
+    }
+
+    // R15 item 1: the gate tests and merges the handed-over sha, not the branch tip.
+    #[test]
+    fn the_gate_tests_and_merges_the_handed_over_sha_not_the_branch_tip() {
+        let e = env();
+        let wt = accepted(&e, "R1", "a.txt", "a\n");
+        let reviewed = load_tasks(&e.ctx).unwrap().tasks[0].sha.clone().unwrap();
+        commit_file(&wt, "late.txt", "late\n");
+        steps(&e, "[[step]]\nname = \"no-late\"\nrun = \"test ! -f late.txt\"\n");
+
+        let tasks = pick_tasks(&e.ctx, &[]).unwrap();
+        assert_eq!(
+            newer_commits(&e.ctx, &tasks),
+            vec!["R1 has newer commits than its hand-over; gating the handed-over sha"]
+        );
+        gate_all(&e).unwrap();
+        let r = latest(&e);
+        assert!(r.green);
+        assert_eq!(r.tips[0].sha, reviewed);
+
+        merge(&e.ctx).unwrap();
+        assert!(e.ctx.root.join("a.txt").exists());
+        assert!(!e.ctx.root.join("late.txt").exists());
+        let on_main = git::run(&e.ctx.root, &["ls-tree", "--name-only", "main"]).unwrap();
+        assert!(!on_main.lines().any(|l| l == "late.txt"), "{on_main}");
+    }
+
+    // R15 item 1: a task with no recorded sha is never gated; the refusal is a red result.
+    #[test]
+    fn a_task_without_a_handed_over_sha_is_refused() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        update_tasks(&e.ctx, |t| {
+            t.tasks[0].sha = None;
+            Ok(())
+        })
+        .unwrap();
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+
+        assert!(gate_all(&e).is_err());
+        let r = latest(&e);
+        assert!(!r.green);
+        assert_eq!(r.merged, None);
+        let why = r.error.unwrap();
+        assert!(why.contains("R1 has no handed-over sha"), "{why}");
+        assert!(r.steps.iter().all(|s| s.exit_code.is_none() && !s.passed));
+        assert!(scratch_is_empty(&e));
+    }
+
+    // R15 item 2: explicit ids refuse a task that is not Accepted, naming its state.
+    #[test]
+    fn explicit_ids_refuse_a_task_that_is_not_accepted() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        update_tasks(&e.ctx, |t| {
+            t.tasks[0].state = TaskState::HandedOver;
+            Ok(())
+        })
+        .unwrap();
+
+        let err = gate(
+            &e.ctx,
+            &GateArgs {
+                tasks: vec!["r1".into()],
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("R1 is handed over"), "{err}");
+        assert!(!e.ctx.gates_dir().join("latest.json").exists());
+    }
+
+    // R15 item 3: merge re-checks that every gated task is still Accepted at the gated sha.
+    #[test]
+    fn merge_refuses_a_task_sent_back_since_the_gate() {
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        gate_all(&e).unwrap();
+        let base = git::sha(&e.ctx.root, "main").unwrap();
+        let back = crate::cli::SendBackArgs {
+            task: "R1".into(),
+            reason: "not yet".into(),
+        };
+        crate::tasks::send_back(&e.ctx, &back).unwrap();
+
+        let err = merge(&e.ctx).unwrap_err().to_string();
+        assert!(err.contains("R1 was sent back since the gate"), "{err}");
+        assert_eq!(git::sha(&e.ctx.root, "main").unwrap(), base);
+        assert_eq!(load_tasks(&e.ctx).unwrap().tasks[0].state, TaskState::SentBack);
+    }
+
+    // R15 item 4: closing a task releases its claims and its worker's untagged ones, nothing else.
+    #[test]
+    fn merge_releases_the_claims_of_the_closed_task() {
+        use crate::claims::{ensure, holder};
+        let e = env();
+        accepted(&e, "R1", "a.txt", "a\n");
+        steps(&e, "[[step]]\nname = \"build\"\nrun = \"true\"\n");
+        ensure(&e.ctx, "a.txt", "w-r1", Some("R1")).unwrap().unwrap();
+        ensure(&e.ctx, "src/untagged.rs", "w-r1", None).unwrap().unwrap();
+        ensure(&e.ctx, "src/other-task.rs", "w-r1", Some("R7"))
+            .unwrap()
+            .unwrap();
+        ensure(&e.ctx, "src/ben.rs", "ben", None).unwrap().unwrap();
+        ensure(&e.ctx, "src/for-r1.rs", "ben", Some("r1")).unwrap().unwrap();
+        gate_all(&e).unwrap();
+
+        merge(&e.ctx).unwrap();
+        assert_eq!(holder(&e.ctx, "a.txt").unwrap(), None);
+        assert_eq!(holder(&e.ctx, "src/untagged.rs").unwrap(), None);
+        assert_eq!(holder(&e.ctx, "src/other-task.rs").unwrap().unwrap().worker, "w-r1");
+        assert_eq!(holder(&e.ctx, "src/ben.rs").unwrap().unwrap().worker, "ben");
+        assert_eq!(holder(&e.ctx, "src/for-r1.rs").unwrap(), None);
     }
 
     #[test]
