@@ -10,16 +10,21 @@ use crate::ctx::Ctx;
 use crate::model::{GateConfig, GateStep};
 use crate::store;
 
-/// `crew/` files written from the templates: (file name, contents).
-const CREW_FILES: [(&str, &str); 8] = [
+/// `crew/` files written from the templates that `--force` may refresh: (file name, contents).
+const TEMPLATE_FILES: [(&str, &str); 3] = [
     ("protocol.md", include_str!("../templates/protocol.md")),
     ("brief-template.md", brief::TEMPLATE),
+    (".gitignore", include_str!("../templates/gitignore")),
+];
+
+/// `crew/` files that hold the project's memory: created when missing, never overwritten, not even with `--force`
+/// (nothing is deleted).
+const MEMORY_FILES: [(&str, &str); 5] = [
     ("decisions.md", include_str!("../templates/decisions.md")),
     ("tracker.md", include_str!("../templates/tracker.md")),
     ("now.md", include_str!("../templates/now.md")),
     ("lessons.md", include_str!("../templates/lessons.md")),
     ("crew.toml", include_str!("../templates/crew.toml")),
-    (".gitignore", include_str!("../templates/gitignore")),
 ];
 
 /// Universal files in the config home (D18): created when missing, never overwritten, not even with `--force`.
@@ -65,9 +70,14 @@ pub fn init(ctx: &Ctx, force: bool) -> Result<Report> {
             r.created.push(dir);
         }
     }
-    for (name, text) in CREW_FILES {
+    for (name, text) in TEMPLATE_FILES {
         write_file(&mut r, &ctx.crew.join(name), text, force)?;
     }
+    for (name, text) in MEMORY_FILES {
+        write_file(&mut r, &ctx.crew.join(name), text, false)?;
+    }
+    let settings = toml::to_string_pretty(&crate::model::Settings::default())?;
+    write_file(&mut r, &ctx.crew.join("settings.toml"), &settings, false)?;
     let (detected, steps) = detect(&ctx.root)?;
     r.detected = detected;
     let gate = toml::to_string_pretty(&GateConfig { steps })?;
@@ -288,18 +298,17 @@ mod tests {
     }
 
     #[test]
-    fn force_rewrites_the_crew_files_but_never_the_config_home() {
+    fn force_refreshes_templates_but_never_memory_or_the_config_home() {
         let e = env();
         init(&e.ctx, false).unwrap();
         fs::write(e.ctx.crew.join("now.md"), "edited\n").unwrap();
+        fs::write(e.ctx.crew.join("protocol.md"), "edited\n").unwrap();
         fs::write(e.ctx.config_home.join("owner.toml"), "language = \"bn\"\n").unwrap();
         fs::write(e.ctx.root.join("Cargo.toml"), "[package]\n").unwrap();
         init(&e.ctx, true).unwrap();
-        assert!(
-            fs::read_to_string(e.ctx.crew.join("now.md"))
-                .unwrap()
-                .contains("## Goal")
-        );
+        assert_eq!(fs::read_to_string(e.ctx.crew.join("now.md")).unwrap(), "edited\n");
+        assert_ne!(fs::read_to_string(e.ctx.crew.join("protocol.md")).unwrap(), "edited\n");
+        assert!(e.ctx.crew.join("settings.toml").exists());
         assert_eq!(steps(&e.ctx)[0].0, "fmt");
         assert_eq!(
             fs::read_to_string(e.ctx.config_home.join("owner.toml")).unwrap(),

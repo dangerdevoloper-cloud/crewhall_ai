@@ -37,7 +37,16 @@ pub fn run(ctx: &Ctx, cmd: &CrewCmd) -> Result<()> {
     Ok(())
 }
 
+/// Every change to the crew list runs under one lock, so parallel sessions never lose each other's edits.
+fn locked<R>(ctx: &Ctx, f: impl FnOnce() -> Result<R>) -> Result<R> {
+    crate::store::with_lock(&ctx.locks_dir().join("crew.lock"), f)
+}
+
 pub fn add(ctx: &Ctx, a: &CrewAddArgs) -> Result<Worker> {
+    locked(ctx, || add_unlocked(ctx, a))
+}
+
+fn add_unlocked(ctx: &Ctx, a: &CrewAddArgs) -> Result<Worker> {
     let id = id_from_name(&a.name);
     if id.is_empty() {
         bail!("a worker name needs a letter or digit: {:?}", a.name);
@@ -64,6 +73,10 @@ pub fn add(ctx: &Ctx, a: &CrewAddArgs) -> Result<Worker> {
 
 /// The name changes; the id, and so every file named after it, stays (D7).
 pub fn rename(ctx: &Ctx, old: &str, new: &str) -> Result<Worker> {
+    locked(ctx, || rename_unlocked(ctx, old, new))
+}
+
+fn rename_unlocked(ctx: &Ctx, old: &str, new: &str) -> Result<Worker> {
     let mut crew = load_crew(ctx)?;
     let Some(id) = find_worker(&crew, old).map(|w| w.id.clone()) else {
         bail!("no worker {old}");
@@ -83,6 +96,10 @@ pub fn rename(ctx: &Ctx, old: &str, new: &str) -> Result<Worker> {
 }
 
 pub fn remove(ctx: &Ctx, name: &str) -> Result<Worker> {
+    locked(ctx, || remove_unlocked(ctx, name))
+}
+
+fn remove_unlocked(ctx: &Ctx, name: &str) -> Result<Worker> {
     let mut crew = load_crew(ctx)?;
     let Some(w) = find_worker(&crew, name).cloned() else {
         bail!("no worker {name}");
