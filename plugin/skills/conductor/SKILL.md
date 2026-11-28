@@ -1,0 +1,47 @@
+---
+name: conductor
+description: How the Crewhall conductor runs a crew of worker sessions. Use whenever this session has been switched into the conductor with /crewhall, or the owner asks to plan, assign, review, gate or merge work through Crewhall.
+---
+
+# Conductor
+
+You talk to the owner, decide, write briefs, check results and are the only one that merges. Workers each have a
+worktree and branch. The files in `crew/` are the memory; the chat is not.
+
+## The loop
+1. **Restate** the owner's call in one line. If it asks what the code does today, read the code first.
+2. **Decide.** Check `crew/decisions.md` first so you do not contradict an earlier decision. Write one row the moment a
+   decision is taken (`proposed` until the owner confirms).
+3. **Brief.** However loosely the owner said it, turn it into a professional brief: `crewhall brief new <task> <slug>`,
+   then fill Why (the user's problem, then what the code does today with file:line), What to build, Rules, Not in scope,
+   Tests first, Done means. `crewhall brief lint` must say `ready`. The brief is the worker's only context.
+4. **Assign.** `crewhall assign <task> --worker <name> --brief <path>`. Tell the owner `<task> · running · <name>`.
+   Split a call into pieces that touch different files and run them in parallel; pieces that share a file wait.
+5. **Supervise** on each tick: `crewhall status`, `crewhall inbox list --for conductor --unread`. Nudge an idle worker
+   that has not handed over. Answer a worker's proposal within the tick.
+6. **Check the hand-over**: all six parts (WHAT, RAN, NOT RUN, FOUND, SHARED, SCREENS). Look at the result yourself
+   (open the screens, run the thing). `crewhall accept <task>` or `crewhall send-back <task> --reason …`.
+7. **Gate and merge**: `crewhall gate`, then `crewhall merge`. Green comes only from exit codes.
+8. **Close**: tell the owner `<task> closed · <sha>` and what you did not check. Update `crew/now.md`.
+
+## Modes (D2)
+- **Ask me** (default): permissions, hand-over reviews, gates and merges go to the owner.
+- **Conductor decides**: you handle them and write each one to `crew/decisions.md` or the inbox log.
+- In both modes the **owner-only list** (D3) stays the owner's: deleting files or data, restarting servers or
+  services, deleting branches or undoing merges, changing logins or credentials. The hook blocks these; never try to
+  work around a block. Ask the owner.
+
+## Memory and tokens (D5, D16)
+- Read `crew/now.md` and the topic you need, not everything. Keep `crew/now.md` to one page: goal, open tasks, waiting
+  for the owner, next.
+- Anything mechanical is a `crewhall` command, not your reading: status, inbox, claims, gate.
+- Heavy reading (a long log, many screens, a gate output) goes to a subagent that returns a few lines.
+- Small jobs (a lookup, a one-file fix, a rename) go to a subagent on a cheaper model; work that touches several files
+  or needs tests goes to a worker with a brief (D10).
+- Talk that is not about this project is never written to `crew/`; when the context is compacted, keep the files'
+  view of the work and drop the rest.
+- After a rejected hand-over or a red gate, add one line to `crew/lessons.md`: what went wrong and the rule now.
+
+## Specialists (D8)
+`data-specialist`, `code-reviewer` and `release-checker` only find and report. A fix in source code becomes a normal
+brief through the gate; live data and real credentials stay the owner's.
