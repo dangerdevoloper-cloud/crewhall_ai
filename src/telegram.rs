@@ -24,9 +24,33 @@ const DEFAULT_API: &str = "https://api.telegram.org";
 const POLL_SECS: u64 = 30;
 const PUSH_EVERY: Duration = Duration::from_secs(30);
 
-const HELP: &str = "/status - workers and counts\n/summary - merged today, open, waiting for you\n\
-/waiting - each item that waits for you\n/mode - show the mode; /mode ask or /mode auto sets it\n\
-/task <text> - a new task for the conductor (plain text works too)\n/help - this list";
+/// The bot's commands: name, what follows it in `/help`, and the description. `/help` and the list Telegram shows
+/// after "/" are both built from this, so they cannot drift.
+const COMMANDS: &[(&str, &str, &str)] = &[
+    ("status", "", "workers and counts"),
+    ("summary", "", "merged today, open, waiting for you"),
+    ("waiting", "", "each item that waits for you"),
+    ("mode", "", "show the mode; /mode ask or /mode auto sets it"),
+    ("task", " <text>", "a new task for the conductor (plain text works too)"),
+    ("help", "", "this list"),
+];
+
+fn help() -> String {
+    COMMANDS
+        .iter()
+        .map(|(name, args, desc)| format!("/{name}{args} - {desc}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Register the commands, so typing "/" in the chat lists them.
+fn set_commands(api: &Api) -> Result<()> {
+    let commands: Vec<Value> = COMMANDS
+        .iter()
+        .map(|(name, _, desc)| json!({"command": name, "description": desc}))
+        .collect();
+    api.call("setMyCommands", json!({ "commands": commands })).map(|_| ())
+}
 
 /// Send a notification to the owner: always an inbox Alert, and Telegram when it is on and configured. A failed
 /// send is reported on stderr and the Alert stays, so a caller such as the tick does not stop on an outage.
@@ -373,6 +397,8 @@ fn notify_with(ctx: &Ctx, text: &str, base: &str) -> Result<()> {
 
 fn serve(ctx: &Ctx, api: &Api, owner: Owner) -> Result<()> {
     println!("Telegram bot running for chat {}; stop it with Ctrl-C.", owner.chat);
+    // Without the list the bot still answers every command, so a failure is only reported.
+    report_failure(set_commands(api));
     let mut last_push: Option<Instant> = None;
     loop {
         if let Err(e) = round(ctx, api, owner, &mut last_push, POLL_SECS) {
@@ -518,8 +544,8 @@ fn on_text(ctx: &Ctx, send_back: &mut Option<String>, text: &str) -> Result<Vec<
         "/mode" => one(format!("Mode set to {}.", mode_name(report::set_mode(ctx, arg)?))),
         "/task" if arg.is_empty() => one("Write the task after /task, or send it as plain text."),
         "/task" => new_task(ctx, arg),
-        "/help" | "/start" => one(HELP),
-        _ => one(format!("Unknown command.\n{HELP}")),
+        "/help" | "/start" => one(help()),
+        _ => one(format!("Unknown command.\n{}", help())),
     }
 }
 
@@ -1268,7 +1294,7 @@ mod tests {
             None,
         );
         poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
-        assert_eq!(texts(&fake), vec![HELP]);
+        assert_eq!(texts(&fake), vec![help()]);
         assert!(
             !fake
                 .calls
@@ -1359,5 +1385,39 @@ mod tests {
         let sent = texts(&fake);
         assert_eq!(sent.len(), 4);
         assert!(sent[3].contains("flaky item"), "{}", sent[3]);
+    }
+
+    // R16 item 14: the command list Telegram shows after "/" is built from the same list as /help.
+    #[test]
+    fn the_commands_are_registered_from_the_same_list_as_help() {
+        let fake = Fake::start(json!([]), None);
+        set_commands(&fake.api()).unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].1, "setMyCommands");
+        let commands = calls[0].2["commands"].as_array().unwrap().clone();
+        let names: Vec<&str> = commands.iter().map(|c| c["command"].as_str().unwrap()).collect();
+        assert_eq!(names, ["status", "summary", "waiting", "mode", "task", "help"]);
+        let help = help();
+        for c in &commands {
+            let (name, desc) = (c["command"].as_str().unwrap(), c["description"].as_str().unwrap());
+            assert!(
+                help.lines()
+                    .any(|l| l.starts_with(&format!("/{name}")) && l.ends_with(&format!(" - {desc}"))),
+                "/{name} - {desc} is not in /help:\n{help}"
+            );
+        }
+        // The /help text itself is unchanged.
+        assert_eq!(
+            help,
+            "/status - workers and counts\n/summary - merged today, open, waiting for you\n\
+             /waiting - each item that waits for you\n/mode - show the mode; /mode ask or /mode auto sets it\n\
+             /task <text> - a new task for the conductor (plain text works too)\n/help - this list"
+        );
+
+        // A refusal is an error for the caller to report; it does not panic.
+        let fake = Fake::start(json!([]), Some("setMyCommands"));
+        let err = set_commands(&fake.api()).err().unwrap();
+        assert!(format!("{err:#}").contains("setMyCommands failed: 401"), "{err:#}");
     }
 }
