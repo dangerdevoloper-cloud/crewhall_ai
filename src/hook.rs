@@ -1,10 +1,10 @@
 //! `crewhall hook <event>`: Claude Code hooks call this with the event JSON on stdin. Owners: Ava (R1), Hank (R12).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::claims::{self, CONDUCTOR};
@@ -29,6 +29,8 @@ const NOW_CHARS: usize = 4000;
 const UNREAD_LINES: usize = 10;
 /// How much of a blocked command an owner-only item carries.
 const COMMAND_CHARS: usize = 200;
+/// What the first session in a repository without a crew reads (R17b).
+const HINT: &str = "Crewhall is installed. Type /crewhall <what you want built> to run this project with a crew.";
 
 /// The fields Crewhall reads from a hook event; unknown fields are ignored.
 #[derive(Debug, Default, Deserialize)]
@@ -76,6 +78,17 @@ pub fn run(a: &HookArgs) -> Result<i32> {
         input.hook_event_name = a.event.clone();
     }
     let ctx = resolve(&input);
+    // Outside a crew only a session's start may print the hint; the config home is read here, at the entry point,
+    // and only then, so other events in a repository without a crew cost no second git call.
+    if ctx.is_none() && input.hook_event_name == "SessionStart" {
+        let out = match event_dir(&input).map(|d| (Ctx::from_dir(&d), d)) {
+            Some((Ok(found), dir)) => outside_crew(&input, &dir, &found.config_home),
+            _ => Outcome::default(),
+        };
+        print!("{}", out.stdout);
+        eprint!("{}", out.stderr);
+        return Ok(out.code);
+    }
     let raw = std::env::var("CREWHALL_WORKER")
         .ok()
         .filter(|w| !w.trim().is_empty())
@@ -96,13 +109,63 @@ fn parse(text: &str) -> Result<HookInput> {
 
 /// The crew of the repository at the event's `cwd` (else the process cwd); `None` when it has no crew/.
 fn resolve(input: &HookInput) -> Option<Ctx> {
-    let dir = match input.cwd.as_deref().filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d),
-        None => std::env::current_dir().ok()?,
-    };
-    let ctx = Ctx::from_dir(&dir).ok()?;
+    let ctx = Ctx::from_dir(&event_dir(input)?).ok()?;
     ctx.require_init().ok()?;
     Some(ctx)
+}
+
+/// The event's `cwd`, else the process cwd.
+fn event_dir(input: &HookInput) -> Option<PathBuf> {
+    match input.cwd.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => Some(PathBuf::from(d)),
+        None => std::env::current_dir().ok(),
+    }
+}
+
+/// Outside a crew only a session's start says anything (R17b): in a git work tree with no crew/, the one-line
+/// pointer to /crewhall, once per repository. Crewhall never sets a project up by itself.
+fn outside_crew(input: &HookInput, dir: &Path, config_home: &Path) -> Outcome {
+    let mut out = Outcome::default();
+    if input.hook_event_name != "SessionStart" {
+        return out;
+    }
+    let Ok(root) = crate::git::main_root(dir) else {
+        return out;
+    };
+    if root.join("crew").exists() {
+        return out;
+    }
+    match first_hint(&root, config_home) {
+        Ok(true) => out.stdout = format!("{HINT}\n"),
+        Ok(false) => {}
+        // Silent rather than a hint repeated at every start while the list cannot be kept.
+        Err(e) => warn(&mut out, format!("cannot keep the list of hinted repositories: {e:#}")),
+    }
+    out
+}
+
+/// True the first time `root` is seen: its path is appended, under a lock, to `<config home>/hinted.txt`, one
+/// repository per line. Nothing is written inside the repository.
+fn first_hint(root: &Path, config_home: &Path) -> Result<bool> {
+    let list = config_home.join("hinted.txt");
+    let line = root.to_string_lossy().into_owned();
+    store::with_lock(&config_home.join("hinted.lock"), || {
+        let seen = match std::fs::read_to_string(&list) {
+            Ok(text) => text.lines().any(|l| l == line),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", list.display())),
+        };
+        if seen {
+            return Ok(false);
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&list)
+            .with_context(|| format!("opening {}", list.display()))?;
+        writeln!(f, "{line}").with_context(|| format!("writing {}", list.display()))?;
+        Ok(true)
+    })
 }
 
 fn decide(input: &HookInput, worker: &str, ctx: Option<&Ctx>) -> Outcome {
@@ -1315,5 +1378,91 @@ mod tests {
         assert_eq!(i.hook_event_name, "Stop");
         assert!(parse("not json").is_err());
         assert!(parse(r#"{"tool_name": 5}"#).is_err());
+    }
+
+    // ---------- R17b: the first-session hint ----------
+
+    fn start_in(dir: &Path) -> HookInput {
+        HookInput {
+            hook_event_name: "SessionStart".into(),
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        }
+    }
+
+    fn hinted(config_home: &Path) -> String {
+        std::fs::read_to_string(config_home.join("hinted.txt")).unwrap_or_default()
+    }
+
+    #[test]
+    fn r17b_the_hint_is_printed_once_per_repository_and_writes_nothing_inside_it() {
+        let r = crate::git::testing::repo();
+        let tmp = r.path().parent().unwrap();
+        let home = tmp.join("config-home");
+        let out = outside_crew(&start_in(r.path()), r.path(), &home);
+        assert_eq!(out.code, 0);
+        assert_eq!(out.stdout, format!("{HINT}\n"));
+        assert_eq!(out.stdout.lines().count(), 1);
+        assert_eq!(hinted(&home), format!("{}\n", r.path().display()));
+        let status = crate::git::run(r.path(), &["status", "--porcelain", "--untracked-files=all"]).unwrap();
+        assert_eq!(status, "", "nothing written inside the repository");
+
+        // The second time it is silent, also from a linked worktree of the same repository.
+        assert_eq!(outside_crew(&start_in(r.path()), r.path(), &home), Outcome::default());
+        let wt = tmp.join("wt");
+        crate::git::worktree_add(r.path(), &wt, "feat/x", "main").unwrap();
+        assert_eq!(outside_crew(&start_in(&wt), &wt, &home), Outcome::default());
+
+        // Another repository gets its own, even when its path only starts like the first one's.
+        let other = tmp.join("repo2");
+        std::fs::create_dir_all(&other).unwrap();
+        crate::git::run(&other, &["init", "-q"]).unwrap();
+        let out = outside_crew(&start_in(&other), &other, &home);
+        assert_eq!(out.stdout, format!("{HINT}\n"));
+        assert_eq!(hinted(&home).lines().count(), 2);
+    }
+
+    #[test]
+    fn r17b_the_hint_is_silent_outside_git() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("config-home");
+        let plain = d.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(outside_crew(&start_in(&plain), &plain, &home), Outcome::default());
+        assert!(!home.join("hinted.txt").exists());
+    }
+
+    #[test]
+    fn r17b_the_hint_is_silent_in_a_repository_with_a_crew() {
+        let e = env();
+        let home = e.ctx.config_home.clone();
+        assert_eq!(
+            outside_crew(&start_in(&e.ctx.root), &e.ctx.root, &home),
+            Outcome::default()
+        );
+        // A crew/ folder without crew.toml counts too: the project is already being set up.
+        let r = crate::git::testing::repo();
+        std::fs::create_dir_all(r.path().join("crew")).unwrap();
+        assert_eq!(outside_crew(&start_in(r.path()), r.path(), &home), Outcome::default());
+        assert!(!home.join("hinted.txt").exists());
+    }
+
+    #[test]
+    fn r17b_every_other_event_outside_a_crew_stays_silent() {
+        let r = crate::git::testing::repo();
+        let home = r.path().parent().unwrap().join("config-home");
+        for event in [
+            "PreToolUse",
+            "UserPromptSubmit",
+            "Stop",
+            "Notification",
+            "PreCompact",
+            "SessionEnd",
+        ] {
+            let mut i = start_in(r.path());
+            i.hook_event_name = event.into();
+            assert_eq!(outside_crew(&i, r.path(), &home), Outcome::default(), "{event}");
+        }
+        assert!(!home.join("hinted.txt").exists());
     }
 }

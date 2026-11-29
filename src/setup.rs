@@ -56,9 +56,13 @@ struct Row {
 pub fn doctor(ctx: &Ctx, a: &DoctorArgs) -> Result<()> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    let plugin_root = std::env::var_os("CLAUDE_PLUGIN_ROOT").map(PathBuf::from);
     let rows = rows(&ctx.root, &path, &home, std::env::consts::OS);
     let Some(name) = &a.install else {
         print!("{}", render(&rows));
+        if let Some(line) = version_line(plugin_root.as_deref(), env!("CARGO_PKG_VERSION")) {
+            println!("{line}");
+        }
         return Ok(());
     };
     let tty = std::io::stdin().is_terminal();
@@ -77,6 +81,20 @@ pub fn doctor(ctx: &Ctx, a: &DoctorArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One line when the binary's version `bin` differs from the plugin's at `plugin_root`; None without a plugin root
+/// or a readable `.claude-plugin/plugin.json` with a version in it.
+fn version_line(plugin_root: Option<&Path>, bin: &str) -> Option<String> {
+    let text = fs::read_to_string(plugin_root?.join(".claude-plugin/plugin.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let plugin = manifest.get("version")?.as_str()?;
+    (plugin != bin).then(|| {
+        format!(
+            "crewhall {bin} does not match the plugin {plugin}: update with /plugin update crewhall@crewhall and the \
+             binary with the plugin's setup"
+        )
+    })
 }
 
 /// The tools this repository needs, each looked up on `path` (and Playwright's browsers under `home`).
@@ -607,6 +625,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn r17b_a_binary_that_does_not_match_its_plugin_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("plugin");
+        fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+        fs::write(
+            root.join(".claude-plugin/plugin.json"),
+            r#"{"name":"crewhall","version":"9.9.9"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            version_line(Some(&root), "0.1.0").as_deref(),
+            Some(
+                "crewhall 0.1.0 does not match the plugin 9.9.9: update with /plugin update crewhall@crewhall and the \
+                 binary with the plugin's setup"
+            )
+        );
+        assert_eq!(version_line(Some(&root), "9.9.9"), None);
+        assert_eq!(version_line(None, "0.1.0"), None);
+        assert_eq!(version_line(Some(&d.path().join("none")), "0.1.0"), None);
     }
 
     // ---------- specialists ----------
