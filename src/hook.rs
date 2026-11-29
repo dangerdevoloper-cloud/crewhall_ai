@@ -11,7 +11,7 @@ use crate::claims::{self, CONDUCTOR};
 use crate::cli::HookArgs;
 use crate::ctx::Ctx;
 use crate::guard::OwnerOnly;
-use crate::model::{ConductorSession, Message, MessageKind, Mode, RunState, Task, TaskState};
+use crate::model::{ConductorSession, GrantKind, Message, MessageKind, Mode, RunState, Task, TaskState};
 use crate::{core, guard, guards, report, store};
 
 /// What PreCompact prints: the summary keeps the project and drops the rest (D5).
@@ -258,26 +258,13 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
                 .into(),
         );
     }
-    if let Some((kind, what)) = owner_only(input, ctx)
-        && !granted(input, ctx, worker, kind, &what, at, &mut out)
-    {
-        tell_owner(ctx, worker, &what, kind, at, &mut out);
-        let grant = kind
-            .grant_kind()
-            .map(|g| {
-                format!(
-                    " The owner can allow one with `crewhall grant {}`.",
-                    guard::kind_name(g)
-                )
-            })
-            .unwrap_or_default();
-        return block(
-            out,
-            format!(
-                "Crewhall: {} is owner-only (D3). The owner has it as an item; carry on without it.{grant}",
-                kind.describe()
-            ),
-        );
+    // A grant that covers this call is used up only once every other check below has passed.
+    let mut covered = None;
+    if let Some((kind, what)) = owner_only(input, ctx) {
+        match coverable(input, ctx, kind, at, &mut out) {
+            Some(g) => covered = Some((kind, g, what)),
+            None => return owner_block(ctx, worker, &what, kind, at, out),
+        }
     }
     if let Some(what) = writes_git_internals(tool, &field) {
         let kind = OwnerOnly::BranchOrHistory;
@@ -324,8 +311,34 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
             }
         }
     }
+    if let Some((kind, g, what)) = covered
+        && !use_up(ctx, worker, g, &what, at, &mut out)
+    {
+        return owner_block(ctx, worker, &what, kind, at, out);
+    }
     set_state(ctx, worker, RunState::Busy, input, &mut out);
     out
+}
+
+/// An owner-only call blocked and queued for the owner (D3), with how to grant it when it is a deploy or restart.
+fn owner_block(ctx: &Ctx, worker: &str, what: &str, kind: OwnerOnly, at: DateTime<Local>, mut out: Outcome) -> Outcome {
+    tell_owner(ctx, worker, what, kind, at, &mut out);
+    let grant = kind
+        .grant_kind()
+        .map(|g| {
+            format!(
+                " The owner can allow one with `crewhall grant {}`.",
+                guard::kind_name(g)
+            )
+        })
+        .unwrap_or_default();
+    block(
+        out,
+        format!(
+            "Crewhall: {} is owner-only (D3). The owner has it as an item; carry on without it.{grant}",
+            kind.describe()
+        ),
+    )
 }
 
 /// A write into a `.git` folder (its hooks or config) by a file tool or a shell redirection, `tee`, `cp`, ….
@@ -363,32 +376,37 @@ fn grants_itself<'a>(tool: &str, field: &impl Fn(&str) -> Option<&'a str>) -> bo
     }
 }
 
-/// A deploy or restart the owner granted once (D28): the grant is used up, the owner told, and the call goes on
-/// through the other checks. Only a shell command whose every other part is allowed uses it.
-fn granted(
+/// The live grant that would let this owner-only call through (D28): a deploy or restart in a shell command whose
+/// every other part is allowed. Nothing is used up here.
+fn coverable(
     input: &HookInput,
     ctx: &Ctx,
-    worker: &str,
     kind: OwnerOnly,
-    what: &str,
     at: DateTime<Local>,
     out: &mut Outcome,
-) -> bool {
-    let Some(g) = kind.grant_kind() else {
-        return false;
-    };
+) -> Option<GrantKind> {
+    let g = kind.grant_kind()?;
     let command = input.tool_input.get("command").and_then(|v| v.as_str());
-    let Some(c) = command.filter(|_| input.tool_name.as_deref() == Some("Bash")) else {
-        return false;
-    };
+    let c = command.filter(|_| input.tool_name.as_deref() == Some("Bash"))?;
     if guard::classify_command_except(c, &cwd(ctx, input), kind).is_some() {
-        return false;
+        return None;
     }
+    match guard::active_grants(ctx, at) {
+        Ok(live) => live.iter().any(|l| l.kind == g).then_some(g),
+        Err(e) => {
+            warn(out, format!("cannot read the grants: {e:#}"));
+            None
+        }
+    }
+}
+
+/// Use the grant up and tell the owner; false when another call used it first.
+fn use_up(ctx: &Ctx, worker: &str, g: GrantKind, what: &str, at: DateTime<Local>, out: &mut Outcome) -> bool {
     match guard::use_grant(ctx, g, at) {
         Ok(true) => {}
         Ok(false) => return false,
         Err(e) => {
-            warn(out, format!("cannot read the grants: {e:#}"));
+            warn(out, format!("cannot use the grant: {e:#}"));
             return false;
         }
     }
@@ -820,7 +838,8 @@ fn memory(ctx: &Ctx, worker: &str, out: &mut Outcome) -> String {
     if worker == CONDUCTOR {
         let mode = match report::load_settings(ctx).map(|s| s.mode) {
             Ok(Mode::Founder) => format!(
-                "founder ({}; log each decision, never ask the owner, run `crewhall wait` after each step)",
+                "founder ({}; log each decision, never ask the owner, run `crewhall wait` after each step with the \
+                 Bash timeout at 600000 ms)",
                 crate::setup::FOUNDER
             ),
             Ok(Mode::Ask) => "ask (the owner decides permissions, hand-over reviews, gates and merges)".into(),
@@ -1693,11 +1712,13 @@ mod tests {
         crate::guard::grant(ctx, "deploy", 120, at(29, 10, 0)).unwrap();
         let live = |t| crate::guard::active_grants(ctx, t).unwrap().len();
 
-        // Another kind on the same line, or a restart, never uses the deploy grant.
+        // Another kind on the same line, a restart, or a call another check blocks never uses the deploy grant.
         for cmd in [
             "vercel --prod && rm -rf x",
             "sh -c 'vercel --prod; rm -rf x'",
             "systemctl restart nginx",
+            "crewhall merge && vercel --prod",
+            "vercel --prod > .git/hooks/pre-push",
         ] {
             assert_eq!(
                 decide_at(&bash(ctx, cmd), "ava", Some(ctx), at(29, 10, 1)).code,
