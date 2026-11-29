@@ -1,0 +1,43 @@
+#!/bin/sh
+# Crewhall's launcher: runs the real binary for this plugin version.
+# Order: $CREWHALL_BIN, the binary /crewhall:setup installs, then a crewhall on PATH that is not this launcher.
+# With none found, hooks stay silent (SessionStart says how to install) so a missing binary never breaks a session.
+
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$here/../.claude-plugin/plugin.json" | sed -n 1p)
+
+if [ -n "${CREWHALL_BIN:-}" ] && [ -x "$CREWHALL_BIN" ]; then
+  exec "$CREWHALL_BIN" "$@"
+fi
+
+bin="${XDG_DATA_HOME:-$HOME/.local/share}/crewhall/bin/crewhall-$version"
+if [ -n "$version" ] && [ -x "$bin" ]; then
+  exec "$bin" "$@"
+fi
+
+found=''
+old_ifs=$IFS
+IFS=:
+set -f
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  [ -x "$dir/crewhall" ] && [ ! -d "$dir/crewhall" ] || continue
+  resolved=$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P) || continue
+  [ "$resolved" = "$here" ] && continue
+  found="$dir/crewhall"
+  break
+done
+set +f
+IFS=$old_ifs
+if [ -n "$found" ]; then
+  exec "$found" "$@"
+fi
+
+if [ "${1:-}" = hook ]; then
+  if [ "${2:-}" = SessionStart ]; then
+    echo "Crewhall's binary is not installed yet: type /crewhall:setup to fetch it."
+  fi
+  exit 0
+fi
+echo "crewhall: the binary is not installed; run /crewhall:setup (or cargo install --git https://github.com/dangerdevoloper-cloud/crewhall_ai)" >&2
+exit 127

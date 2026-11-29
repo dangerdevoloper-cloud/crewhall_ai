@@ -23,20 +23,26 @@ you ──► conductor session (Claude Code + the Crewhall plugin)
 
 ## Ten-minute start
 
-You need git, tmux, Claude Code and a Rust toolchain. Crewhall runs on Linux, macOS and WSL.
+You need git, tmux and Claude Code. Crewhall runs on Linux, macOS and WSL.
 
 ```sh
-# 1. The binary (one static file; every mechanical job runs here and spends no model tokens)
-cargo install --git https://github.com/dangerdevoloper-cloud/crewhall_ai
-
-# 2. The plugin, inside Claude Code
+# 1. The plugin, inside Claude Code
 /plugin marketplace add dangerdevoloper-cloud/crewhall_ai
 /plugin install crewhall@crewhall
 /reload-plugins
 
+# 2. The binary, once (one static file; every mechanical job runs here and spends no model tokens)
+/crewhall:setup
+
 # 3. In the repository you want to work on, in the session you are already using
 /crewhall build the settings page the way we just discussed
 ```
+
+`/crewhall:setup` says what it will fetch and asks first. On yes it downloads the binary built for your machine from
+the project's GitHub release, checks its sha256 against the release's `SHA256SUMS`, and saves it under
+`~/.local/share/crewhall/bin/`. Nothing is downloaded without your yes. If you have a Rust toolchain you can build it
+instead with `cargo install --git https://github.com/dangerdevoloper-cloud/crewhall_ai`; the plugin finds a
+`crewhall` on your PATH.
 
 `/crewhall` keeps everything said earlier in the session. It runs `crewhall init` (with your OK) to create `crew/`,
 works out your build, test and lint commands for the gate, and writes down what was already decided. From then on

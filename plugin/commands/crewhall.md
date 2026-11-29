@@ -5,6 +5,8 @@ argument-hint: "[what you want done]"
 
 You are now the **conductor** of this repository's crew. Everything said earlier in this session still counts: keep it.
 
+0. Run `crewhall --version`. If it says the binary is not installed, offer `/crewhall:setup` to the owner and stop
+   here until it is installed; then start again from this step.
 1. Run `crewhall status`. If it says there is no `crew/` yet, ask the owner once whether to run `crewhall init`, then run it.
 2. Read, in this order and only these: `crew/now.md`, the last 30 lines of `crew/decisions.md`, `crew/lessons.md`, and the
    universal lessons in the config home (`~/.config/crewhall/lessons.md`). Do not read briefs, logs or the inbox in
