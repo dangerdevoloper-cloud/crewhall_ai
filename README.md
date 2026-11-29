@@ -36,7 +36,7 @@ You need git, tmux and Claude Code. Crewhall runs on Linux, macOS and WSL.
 /reload-plugins
 
 # 3. In the repository you want to work on, in the session you are already using
-/crewhall build the settings page the way we just discussed
+/crewhall:start build the settings page the way we just discussed
 ```
 
 `/crewhall:setup` says what it will fetch and asks first. On yes it downloads the binary built for your machine from
@@ -46,7 +46,7 @@ your yes. If you have a Rust toolchain you can build it
 instead with `cargo install --git https://github.com/dangerdevoloper-cloud/crewhall_ai`; the plugin finds a
 `crewhall` on your PATH.
 
-`/crewhall` keeps everything said earlier in the session. It runs `crewhall init` (with your OK) to create `crew/`,
+`/crewhall:start` keeps everything said earlier in the session. Writing "crewhall, …" in plain words works too. It runs `crewhall init` (with your OK) to create `crew/`,
 works out your build, test and lint commands for the gate, and writes down what was already decided. From then on
 it works as the conductor.
 

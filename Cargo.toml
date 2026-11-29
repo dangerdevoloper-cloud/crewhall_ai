@@ -1,6 +1,6 @@
 [package]
 name = "crewhall"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Turn one Claude Code session into the conductor of a crew of worker sessions, with the working rules built in."
 rust-version = "1.89"

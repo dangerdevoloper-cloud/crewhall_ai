@@ -30,7 +30,7 @@ const UNREAD_LINES: usize = 10;
 /// How much of a blocked command an owner-only item carries.
 const COMMAND_CHARS: usize = 200;
 /// What the first session in a repository without a crew reads (R17b).
-const HINT: &str = "Crewhall is installed. Type /crewhall <what you want built> to run this project with a crew.";
+const HINT: &str = "Crewhall is installed. Type /crewhall:start <what you want built> to run this project with a crew.";
 
 /// The fields Crewhall reads from a hook event; unknown fields are ignored.
 #[derive(Debug, Default, Deserialize)]
@@ -123,7 +123,7 @@ fn event_dir(input: &HookInput) -> Option<PathBuf> {
 }
 
 /// Outside a crew only a session's start says anything (R17b): in a git work tree with no crew/, the one-line
-/// pointer to /crewhall, once per repository. Crewhall never sets a project up by itself.
+/// pointer to /crewhall:start, once per repository. Crewhall never sets a project up by itself.
 fn outside_crew(input: &HookInput, dir: &Path, config_home: &Path) -> Outcome {
     let mut out = Outcome::default();
     if input.hook_event_name != "SessionStart" {

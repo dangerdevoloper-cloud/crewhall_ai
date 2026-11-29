@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 (2026-11-29)
+
+- The main command is `/crewhall:start`. Claude Code names plugin commands `plugin:command`, so a bare `/crewhall`
+  never existed. Writing "crewhall, …" in plain words also switches the session into the conductor.
+- Install without Rust: the plugin finds its binary, and `/crewhall:setup` fetches a checksum-checked release binary
+  after you say yes.
+- CI on Linux and macOS, a one-time hint in a new project, a version check in `crewhall doctor`.
+
 ## 0.1.0 (2026-11-29)
 
 First version. The conductor loop (init, crew, briefs with a lint, assign, the six-part hand-over, review, a gate on

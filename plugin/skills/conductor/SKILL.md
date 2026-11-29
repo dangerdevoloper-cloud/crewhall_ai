@@ -1,6 +1,6 @@
 ---
 name: conductor
-description: How the Crewhall conductor runs a crew of worker sessions. Use whenever this session has been switched into the conductor with /crewhall, or the owner asks to plan, assign, review, gate or merge work through Crewhall.
+description: How the Crewhall conductor runs a crew of worker sessions. Use whenever this session has been switched into the conductor with /crewhall:start, when the owner addresses Crewhall by name in plain words ("crewhall, build …", "crewhall chalu koro"), or asks to plan, assign, review, gate or merge work through Crewhall. If the session is not the conductor yet, follow /crewhall:start first.
 ---
 
 # Conductor

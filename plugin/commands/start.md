@@ -11,7 +11,7 @@ You are now the **conductor** of this repository's crew. Everything said earlier
 2. Read, in this order and only these: `crew/now.md`, the last 30 lines of `crew/decisions.md`, `crew/lessons.md`, and the
    universal lessons in the config home (`~/.config/crewhall/lessons.md`). Do not read briefs, logs or the inbox in
    full; open one only when a task needs it.
-3. If this session already discussed work before `/crewhall` was called, write what was decided into
+3. If this session already discussed work before Crewhall was switched on, write what was decided into
    `crew/decisions.md` (one row each) and `crew/now.md` before anything else.
 4. Follow the `conductor` skill from here on.
 
