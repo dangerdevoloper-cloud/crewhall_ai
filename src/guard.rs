@@ -1,19 +1,24 @@
 //! The owner-only list (D3): commands no conductor or worker may run. Owner: Ava.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
 use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::cli::GuardCmd;
+use crate::ctx::Ctx;
+use crate::model::{Grant, GrantKind, Grants};
+use crate::store;
 
-/// The four kinds of action only the owner may take (D3).
+/// The kinds of action only the owner may take (D3, D28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerOnly {
     Delete,
     Restart,
     BranchOrHistory,
     Credentials,
+    Deploy,
 }
 
 impl OwnerOnly {
@@ -23,6 +28,16 @@ impl OwnerOnly {
             OwnerOnly::Restart => "restarting or stopping servers or services",
             OwnerOnly::BranchOrHistory => "deleting branches or rewriting history",
             OwnerOnly::Credentials => "touching logins or credentials",
+            OwnerOnly::Deploy => "deploying or pushing to a server",
+        }
+    }
+
+    /// The grant that lets one such command through, for the kinds the owner can grant.
+    pub fn grant_kind(&self) -> Option<GrantKind> {
+        match self {
+            OwnerOnly::Deploy => Some(GrantKind::Deploy),
+            OwnerOnly::Restart => Some(GrantKind::Restart),
+            _ => None,
         }
     }
 }
@@ -38,12 +53,116 @@ pub fn run(cmd: &GuardCmd) -> Result<()> {
     Ok(())
 }
 
+// ---------- one-time grants (D28) ----------
+
+/// How long a grant lasts when the owner names no time.
+pub const GRANT_MINUTES: u64 = 120;
+
+fn grants_file(ctx: &Ctx) -> std::path::PathBuf {
+    ctx.run_dir().join("grants.json")
+}
+
+fn grant_lock(ctx: &Ctx) -> std::path::PathBuf {
+    ctx.locks_dir().join("grants.lock")
+}
+
+pub fn kind_name(k: GrantKind) -> &'static str {
+    match k {
+        GrantKind::Deploy => "deploy",
+        GrantKind::Restart => "restart",
+    }
+}
+
+fn alive(g: &Grant, at: DateTime<Local>) -> bool {
+    DateTime::parse_from_rfc3339(&g.expires).is_ok_and(|e| at < e)
+}
+
+fn clock(t: &str) -> String {
+    DateTime::parse_from_rfc3339(t)
+        .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| t.to_string())
+}
+
+/// The owner allows one deploy or restart within `minutes`. The binary cannot tell the owner from an agent; the
+/// hook refuses `crewhall grant` from every agent shell, so only the owner's own prompt (`!`), terminal or Telegram
+/// reaches here.
+pub fn grant(ctx: &Ctx, kind: &str, minutes: u64, at: DateTime<Local>) -> Result<String> {
+    let kind = match kind.trim().to_lowercase().as_str() {
+        "deploy" => GrantKind::Deploy,
+        "restart" => GrantKind::Restart,
+        other => bail!("a grant is for deploy or restart, not {other:?}"),
+    };
+    if minutes == 0 || minutes > 24 * 60 {
+        bail!("a grant lasts 1 to 1440 minutes, not {minutes}");
+    }
+    let stamp = |t: DateTime<Local>| t.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let g = Grant {
+        kind,
+        granted: stamp(at),
+        expires: stamp(at + TimeDelta::minutes(minutes as i64)),
+    };
+    store::with_lock(&grant_lock(ctx), || {
+        let mut all: Grants = store::read_json(&grants_file(ctx))?;
+        all.grants.retain(|g| alive(g, at));
+        all.grants.push(g.clone());
+        store::write_json(&grants_file(ctx), &all)
+    })?;
+    let name = kind_name(kind);
+    Ok(format!(
+        "Granted once: {name}, for {minutes} minutes (until {}). The next {name} command is allowed, then the grant \
+         is used up.",
+        clock(&g.expires)
+    ))
+}
+
+/// The grants not yet used or expired, oldest first.
+pub fn active_grants(ctx: &Ctx, at: DateTime<Local>) -> Result<Vec<Grant>> {
+    let all: Grants = store::read_json(&grants_file(ctx))?;
+    Ok(all.grants.into_iter().filter(|g| alive(g, at)).collect())
+}
+
+/// `crewhall grants`: one line per live grant.
+pub fn grants_text(ctx: &Ctx, at: DateTime<Local>) -> Result<String> {
+    let live = active_grants(ctx, at)?;
+    if live.is_empty() {
+        return Ok("no grants (the owner grants one with `crewhall grant deploy|restart`)\n".into());
+    }
+    Ok(live
+        .iter()
+        .map(|g| format!("{} until {}\n", kind_name(g.kind), clock(&g.expires)))
+        .collect())
+}
+
+/// Use up the oldest live grant of `kind`; false when there is none.
+pub fn use_grant(ctx: &Ctx, kind: GrantKind, at: DateTime<Local>) -> Result<bool> {
+    store::with_lock(&grant_lock(ctx), || {
+        let mut all: Grants = store::read_json(&grants_file(ctx))?;
+        all.grants.retain(|g| alive(g, at));
+        let Some(i) = all.grants.iter().position(|g| g.kind == kind) else {
+            store::write_json(&grants_file(ctx), &all)?;
+            return Ok(false);
+        };
+        all.grants.remove(i);
+        store::write_json(&grants_file(ctx), &all)?;
+        Ok(true)
+    })
+}
+
 /// Judge a shell command line run in `cwd`. Every simple command in it is judged by its program and arguments,
 /// including the ones inside `$(…)`, backticks, `sh -c`, `eval`, `find -exec` and wrappers like `sudo` or `xargs`.
 /// An operand of `git checkout` that names an existing file in `cwd` is a path, so the checkout discards changes.
 pub fn classify_command_in(cmd: &str, cwd: &Path) -> Option<OwnerOnly> {
-    classify_at(cmd, cwd, 0)
+    classify_at(cmd, cwd, None, 0)
 }
+
+/// Like `classify_command_in`, but every command of kind `granted` passes: what is left on the line is judged. A
+/// grant covers a line only when this is none.
+pub fn classify_command_except(cmd: &str, cwd: &Path, granted: OwnerOnly) -> Option<OwnerOnly> {
+    classify_at(cmd, cwd, Some(granted), 0)
+}
+
+/// A kind of owner-only command that a grant lets through while the rest of the line is judged.
+type Skip = Option<OwnerOnly>;
 
 /// Judge a file path a tool reads or writes.
 pub fn classify_path(path: &str) -> Option<OwnerOnly> {
@@ -108,7 +227,7 @@ fn subject_at(cmd: &str, cwd: &Path, depth: usize) -> Option<String> {
             if let Some(s) = scripts.into_iter().find_map(|t| subject_at(t, cwd, depth + 1)) {
                 return Some(s);
             }
-            if classify_words(&c.words, cwd, depth) != Some(OwnerOnly::Credentials) {
+            if classify_words(&c.words, cwd, None, depth) != Some(OwnerOnly::Credentials) {
                 continue;
             }
         }
@@ -137,7 +256,7 @@ const MARK: char = '\u{1}';
 
 const WRAPPERS: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice", "timeout", "xargs",
-    "stdbuf", "watch", "setsid", "strace",
+    "stdbuf", "watch", "setsid", "strace", "npx", "bunx",
 ];
 const KEYWORDS: &[&str] = &["!", "{", "}", "if", "then", "else", "elif", "do", "while", "until"];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
@@ -161,7 +280,7 @@ static MONGO_DROP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bdropdatabase\b|\.drop\s*\(|\bdeletemany\s*\(|\bremove\s*\(\s*\{\s*\}\s*\)").expect("valid regex")
 });
 
-fn classify_at(cmd: &str, cwd: &Path, depth: usize) -> Option<OwnerOnly> {
+fn classify_at(cmd: &str, cwd: &Path, skip: Skip, depth: usize) -> Option<OwnerOnly> {
     if depth > MAX_DEPTH {
         return Some(OwnerOnly::Delete);
     }
@@ -172,7 +291,7 @@ fn classify_at(cmd: &str, cwd: &Path, depth: usize) -> Option<OwnerOnly> {
         if c.arith {
             // Variables here are numbers, not programs; a word that names a program is still judged.
             let words: Vec<String> = c.words.iter().skip_while(|w| is_unknown_program(w)).cloned().collect();
-            if let Some(k) = classify_words(&words, cwd, depth) {
+            if let Some(k) = classify_words(&words, cwd, skip, depth) {
                 return Some(k);
             }
             continue;
@@ -180,7 +299,7 @@ fn classify_at(cmd: &str, cwd: &Path, depth: usize) -> Option<OwnerOnly> {
         if c.redirects.iter().any(|(_, t)| names_credential(t)) {
             return Some(OwnerOnly::Credentials);
         }
-        if let Some(k) = classify_words(&c.words, cwd, depth) {
+        if let Some(k) = classify_words(&c.words, cwd, skip, depth) {
             return Some(k);
         }
         // A SQL client reading a file: what it runs is unknown.
@@ -218,7 +337,7 @@ fn classify_at(cmd: &str, cwd: &Path, depth: usize) -> Option<OwnerOnly> {
     if cmds.iter().any(|c| feeds_shell(&c.words)) {
         for c in &cmds {
             for text in c.heredocs.iter().chain(c.words.iter()) {
-                if let Some(k) = classify_at(text, cwd, depth + 1) {
+                if let Some(k) = classify_at(text, cwd, skip, depth + 1) {
                     return Some(k);
                 }
             }
@@ -306,7 +425,12 @@ fn feeds_shell(words: &[String]) -> bool {
     })
 }
 
-fn classify_words(words: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
+/// One simple command's kind; the granted kind (`skip`) counts as allowed, here and in every command nested in it.
+fn classify_words(words: &[String], cwd: &Path, skip: Skip, depth: usize) -> Option<OwnerOnly> {
+    classify_simple(words, cwd, skip, depth).filter(|k| Some(*k) != skip)
+}
+
+fn classify_simple(words: &[String], cwd: &Path, skip: Skip, depth: usize) -> Option<OwnerOnly> {
     use OwnerOnly::*;
     if depth > MAX_DEPTH {
         return Some(Delete);
@@ -327,16 +451,18 @@ fn classify_words(words: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnl
         return Some(Delete);
     }
     let prog = program(&words[start]);
+    // A package runner's `vercel@latest` is `vercel`.
+    let prog = prog.split('@').next().filter(|p| !p.is_empty()).unwrap_or(&prog);
     let args = &words[start + 1..];
     let has = |names: &[&str]| args.iter().any(|a| names.contains(&a.as_str()));
     let sub = word_at(args, sub_index(args, &[]));
-    match prog.as_str() {
+    match prog {
         "command" if matches!(word_at(args, 0), "-v" | "-V") => None,
-        p if WRAPPERS.contains(&p) => wrapped(args, cwd, depth),
-        p if SHELLS.contains(&p) || p == "su" => dash_c_script(args).and_then(|s| classify_at(s, cwd, depth + 1)),
-        "eval" => classify_at(&args.join(" "), cwd, depth + 1),
+        p if WRAPPERS.contains(&p) => wrapped(args, cwd, skip, depth),
+        p if SHELLS.contains(&p) || p == "su" => dash_c_script(args).and_then(|s| classify_at(s, cwd, skip, depth + 1)),
+        "eval" => classify_at(&args.join(" "), cwd, skip, depth + 1),
         "rm" | "rmdir" | "unlink" | "shred" | "truncate" | "dropdb" => Some(Delete),
-        "find" => classify_find(args, cwd, depth),
+        "find" => classify_find(args, cwd, skip, depth),
         "rsync"
             if args
                 .iter()
@@ -345,7 +471,7 @@ fn classify_words(words: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnl
             Some(Delete)
         }
         "psql" if args.iter().any(|a| a.starts_with("-f") || a.starts_with("--file")) => Some(Delete),
-        "ssh" => classify_ssh(args, cwd, depth),
+        "ssh" => classify_ssh(args, cwd, skip, depth),
         "kubectl" => classify_kubectl(args),
         "git" => classify_git(args, cwd),
         "docker" | "podman" => classify_docker(args),
@@ -359,25 +485,46 @@ fn classify_words(words: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnl
             Some(Credentials)
         }
         "ssh-keygen" | "ssh-add" | "passwd" | "chpasswd" => Some(Credentials),
-        "crewhall" => classify_crewhall(args, cwd, depth),
+        "crewhall" => classify_crewhall(args, cwd, skip, depth),
+        // Deploys (D28). A verb anywhere among the arguments counts, so options with values before it change nothing.
+        "vercel" if has(&["deploy"]) || args.iter().any(|a| a == "--prod" || a.starts_with("--prod=")) => Some(Deploy),
+        "netlify" | "fly" | "flyctl" | "serverless" | "sls" | "eb" | "cdk" | "gcloud" | "aws" if has(&["deploy"]) => {
+            Some(Deploy)
+        }
+        "railway" if has(&["up"]) => Some(Deploy),
+        "heroku" => Some(Deploy),
+        "helm" if has(&["install", "upgrade", "rollback"]) => Some(Deploy),
+        "terraform" if has(&["apply", "destroy"]) => Some(Deploy),
+        "pulumi" if has(&["up", "destroy"]) => Some(Deploy),
+        "npm" | "pnpm" | "yarn" | "cargo" if has(&["publish"]) && !has(&["--dry-run"]) => Some(Deploy),
+        "rsync" | "scp" if remote_target(args) => Some(Deploy),
         _ => None,
     }
 }
 
+/// The last operand names another machine: `host:path`, `user@host:`, `host::module` or `rsync://…`.
+fn remote_target(args: &[String]) -> bool {
+    args.iter().rev().find(|a| !a.starts_with('-')).is_some_and(|t| {
+        t.contains("://")
+            || t.split_once(':')
+                .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+    })
+}
+
 /// `crewhall heavy [--] <cmd>` and `crewhall run <worker> [--] <cmd>` run `<cmd>`, so it is judged like a wrapper's,
 /// as the joined text the binary itself checks.
-fn classify_crewhall(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
+fn classify_crewhall(args: &[String], cwd: &Path, skip: Skip, depth: usize) -> Option<OwnerOnly> {
     let j = sub_index(args, &[]);
-    let skip = match word_at(args, j) {
+    let from = match word_at(args, j) {
         "heavy" => j + 1,
         "run" => j + 2,
         _ => return None,
     };
-    let mut cmd = args.get(skip..).unwrap_or(&[]);
+    let mut cmd = args.get(from..).unwrap_or(&[]);
     if cmd.first().is_some_and(|a| a == "--") {
         cmd = &cmd[1..];
     }
-    classify_at(&cmd.join(" "), cwd, depth + 1)
+    classify_at(&cmd.join(" "), cwd, skip, depth + 1)
 }
 
 /// An assignment that gets past the main-branch pre-push lock: `CREWHALL_MERGE` (which tells the lock a push comes
@@ -412,11 +559,11 @@ fn data_reset(words: &[String]) -> bool {
 
 /// The command a wrapper runs. Its options may take values (`sudo -u bob rm`), so every later position is tried
 /// as the start of the command; a nested wrapper already tries every position after it.
-fn wrapped(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
+fn wrapped(args: &[String], cwd: &Path, skip: Skip, depth: usize) -> Option<OwnerOnly> {
     for k in 0..args.len() {
         // `sudo -u $USER ls`: a variable right after an option is that option's value, not the program.
         let option_value = k > 0 && args[k - 1].starts_with('-') && is_unknown_program(&args[k]);
-        if !option_value && let Some(kind) = classify_words(&args[k..], cwd, depth + 1) {
+        if !option_value && let Some(kind) = classify_words(&args[k..], cwd, skip, depth + 1) {
             return Some(kind);
         }
         if WRAPPERS.contains(&program(&args[k]).as_str()) {
@@ -426,7 +573,7 @@ fn wrapped(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
     None
 }
 
-fn classify_find(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
+fn classify_find(args: &[String], cwd: &Path, skip: Skip, depth: usize) -> Option<OwnerOnly> {
     if args.iter().any(|a| a == "-delete") {
         return Some(OwnerOnly::Delete);
     }
@@ -435,7 +582,7 @@ fn classify_find(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly>
         if matches!(args[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
             let rest = &args[i + 1..];
             let end = rest.iter().position(|a| a == ";" || a == "+").unwrap_or(rest.len());
-            if let Some(k) = classify_words(&rest[..end], cwd, depth + 1) {
+            if let Some(k) = classify_words(&rest[..end], cwd, skip, depth + 1) {
                 return Some(k);
             }
             i += end;
@@ -445,8 +592,9 @@ fn classify_find(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly>
     None
 }
 
-/// `ssh [options] host [command…]`: the remote command is judged like a local one.
-fn classify_ssh(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
+/// `ssh [options] host [command…]`: the remote command is judged like a local one; any other remote command runs on a
+/// server, so it is a deploy (D28). A bare login is allowed.
+fn classify_ssh(args: &[String], cwd: &Path, skip: Skip, depth: usize) -> Option<OwnerOnly> {
     let with_value = [
         "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R",
         "-S", "-W", "-w",
@@ -456,7 +604,7 @@ fn classify_ssh(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> 
     if remote.is_empty() {
         return None;
     }
-    classify_at(&remote.join(" "), cwd, depth + 1)
+    classify_at(&remote.join(" "), cwd, skip, depth + 1).or(Some(OwnerOnly::Deploy))
 }
 
 fn classify_kubectl(args: &[String]) -> Option<OwnerOnly> {
@@ -482,6 +630,8 @@ fn classify_kubectl(args: &[String]) -> Option<OwnerOnly> {
         "drain" => Some(Restart),
         "rollout" if word_at(rest, sub_index(rest, &[])) == "restart" => Some(Restart),
         "scale" if to_zero => Some(Restart),
+        "rollout" if matches!(word_at(rest, sub_index(rest, &[])), "status" | "history") => None,
+        "apply" | "rollout" | "set" | "scale" | "replace" => Some(Deploy),
         _ => None,
     }
 }
@@ -538,6 +688,7 @@ fn classify_git(args: &[String], cwd: &Path) -> Option<OwnerOnly> {
         "push" if rest.iter().any(force_or_delete) || has(&["--no-verify"]) || pushes_main(rest) => {
             Some(BranchOrHistory)
         }
+        "push" if pushes_to_heroku(rest) => Some(Deploy),
         "config" if rest.iter().any(hooks_path) => Some(BranchOrHistory),
         "reset" if has(&["--hard", "--merge"]) => Some(BranchOrHistory),
         "revert" | "rebase" | "filter-branch" | "filter-repo" | "update-ref" => Some(BranchOrHistory),
@@ -559,6 +710,13 @@ fn pushes_main(rest: &[String]) -> bool {
             let dest = dest.strip_prefix("refs/").unwrap_or(dest);
             matches!(dest.strip_prefix("heads/").unwrap_or(dest), "main" | "master")
         })
+}
+
+/// A push whose remote is Heroku: a deploy (D28).
+fn pushes_to_heroku(rest: &[String]) -> bool {
+    operands(rest, &["--repo", "-o", "--push-option", "--receive-pack", "--exec"])
+        .first()
+        .is_some_and(|r| *r == "heroku" || r.contains("heroku.com"))
 }
 
 /// `git checkout` operands that are paths, not a branch: one that exists in `dir`, a pattern no branch name can be
@@ -588,11 +746,13 @@ fn classify_docker(args: &[String]) -> Option<OwnerOnly> {
         "rm" | "rmi" => Some(Delete),
         "restart" | "stop" | "kill" => Some(Restart),
         "login" | "logout" => Some(Credentials),
+        "push" => Some(Deploy),
         "compose" => classify_compose(rest),
         "volume" | "container" | "image" | "network" | "system" | "builder" => {
             match word_at(rest, sub_index(rest, &[])) {
                 "rm" | "remove" | "prune" => Some(Delete),
                 "restart" | "stop" | "kill" if sub == "container" => Some(Restart),
+                "push" if sub == "image" => Some(Deploy),
                 _ => None,
             }
         }
@@ -1416,10 +1576,18 @@ mod tests {
                 "kubectl --context prod drain node-1",
             ],
         );
+        // R18a: other scaling and rollouts change what runs on the cluster.
+        check(
+            Deploy,
+            &[
+                "kubectl scale deployment api --replicas=3",
+                "kubectl rollout undo deployment/api",
+            ],
+        );
         for c in [
             "kubectl get pods",
-            "kubectl scale deployment api --replicas=3",
             "kubectl rollout status deployment/api",
+            "kubectl rollout history deployment/api",
         ] {
             assert_eq!(classify_command(c), None, "{c:?} should be allowed");
         }
@@ -1436,8 +1604,10 @@ mod tests {
             ],
         );
         check(Restart, &["ssh -o BatchMode=yes prod 'sudo systemctl restart nginx'"]);
-        assert_eq!(classify_command("ssh prod 'ls -la'"), None);
+        // R18a: any other remote command runs on a server, so it is a deploy; a bare login is not.
+        check(Deploy, &["ssh prod 'ls -la'", "ssh -p 2222 deploy@prod ./release.sh"]);
         assert_eq!(classify_command("ssh prod"), None);
+        assert_eq!(classify_command("ssh -i key.pub -p 22 prod"), None);
     }
 
     #[test]
@@ -1829,8 +1999,156 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_description() {
-        for k in [Delete, Restart, BranchOrHistory, Credentials] {
+        for k in [Delete, Restart, BranchOrHistory, Credentials, Deploy] {
             assert!(!k.describe().is_empty());
         }
+        assert_eq!(Deploy.describe(), "deploying or pushing to a server");
+    }
+
+    // R18a item 2: deploying is the owner's.
+    #[test]
+    fn r18a_deploy_forms_are_owner_only() {
+        check(
+            Deploy,
+            &[
+                "vercel --prod",
+                "vercel deploy",
+                "vercel deploy --prebuilt",
+                "npx vercel --prod",
+                "npx vercel@latest deploy",
+                "netlify deploy --prod",
+                "fly deploy",
+                "flyctl deploy --remote-only",
+                "railway up",
+                "heroku releases:rollback",
+                "heroku ps:scale web=2 -a app",
+                "git push heroku feat/x",
+                "git push https://git.heroku.com/app.git HEAD",
+                "kubectl apply -f k8s/",
+                "kubectl -n prod rollout undo deployment/api",
+                "kubectl set image deployment/api api=img:2",
+                "kubectl scale deployment api --replicas=3",
+                "kubectl replace -f pod.yaml",
+                "helm install web ./chart",
+                "helm upgrade --install web ./chart",
+                "helm rollback web 1",
+                "docker push ghcr.io/x/y:1",
+                "docker image push ghcr.io/x/y:1",
+                "terraform apply -auto-approve",
+                "terraform destroy",
+                "pulumi up --yes",
+                "pulumi destroy",
+                "serverless deploy",
+                "sls deploy --stage prod",
+                "gcloud app deploy",
+                "gcloud run deploy api --image x",
+                "aws deploy create-deployment --application-name x",
+                "aws cloudformation deploy --template-file t.yml",
+                "eb deploy",
+                "cdk deploy",
+                "npm publish",
+                "pnpm publish --access public",
+                "yarn publish",
+                "cargo publish",
+                "rsync -av dist/ prod:/srv/www",
+                "rsync -a dist/ deploy@prod.example.com:/srv",
+                "rsync dist/ rsync://prod/www",
+                "scp build.tar prod:",
+                "scp -P 2222 app.tar deploy@prod:/srv/app.tar",
+                "ssh prod ./release.sh",
+                "cd app && vercel --prod",
+            ],
+        );
+        for c in [
+            "vercel dev",
+            "vercel",
+            "vercel build",
+            "netlify dev",
+            "fly status",
+            "railway logs",
+            "kubectl get pods",
+            "kubectl describe pod web",
+            "kubectl logs api",
+            "helm list",
+            "helm template ./chart",
+            "docker build -t x .",
+            "docker pull node:22",
+            "terraform plan",
+            "terraform init",
+            "pulumi preview",
+            "gcloud config list",
+            "aws s3 ls",
+            "npm test",
+            "npm publish --dry-run",
+            "cargo publish --dry-run",
+            "cargo build",
+            "rsync -av src/ backup/",
+            "rsync -av prod:/var/log/app.log logs/",
+            "scp prod:/var/log/app.log .",
+            "ssh prod",
+            "git push origin feat/x",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
+        // The other kinds still win where they applied before.
+        assert_eq!(classify_command("rsync -a --delete dist/ prod:/srv"), Some(Delete));
+        assert_eq!(
+            classify_command("kubectl rollout restart deployment/api"),
+            Some(Restart)
+        );
+        assert_eq!(classify_command("git push heroku main"), Some(BranchOrHistory));
+        assert_eq!(classify_command("aws configure"), Some(Credentials));
+        assert_eq!(classify_command("ssh prod 'rm -rf /srv'"), Some(Delete));
+    }
+
+    // R18a item 3: a grant for one kind never lets another kind on the same line through.
+    #[test]
+    fn r18a_a_grant_covers_only_its_own_kind() {
+        let except = |c: &str, k: OwnerOnly| classify_command_except(c, Path::new("/nonexistent-crewhall-cwd"), k);
+        assert_eq!(except("vercel --prod", Deploy), None);
+        assert_eq!(except("cd app && npm run build && vercel --prod", Deploy), None);
+        assert_eq!(except("vercel --prod && rm -rf x", Deploy), Some(Delete));
+        assert_eq!(except("sh -c 'vercel --prod; rm -rf x'", Deploy), Some(Delete));
+        assert_eq!(except("ssh prod 'rm -rf /srv'", Deploy), Some(Delete));
+        assert_eq!(
+            except("vercel --prod && systemctl restart nginx", Deploy),
+            Some(Restart)
+        );
+        assert_eq!(except("systemctl restart nginx", Restart), None);
+        assert_eq!(except("systemctl restart nginx", Deploy), Some(Restart));
+        assert_eq!(
+            except("kubectl apply -f x && git push --force", Deploy),
+            Some(BranchOrHistory)
+        );
+    }
+
+    fn at(h: u32, m: u32) -> chrono::DateTime<chrono::Local> {
+        use chrono::TimeZone;
+        chrono::Local.with_ymd_and_hms(2026, 11, 29, h, m, 0).unwrap()
+    }
+
+    #[test]
+    fn r18a_a_grant_is_used_once_within_its_time() {
+        use crate::model::GrantKind;
+        let e = crate::core::testing::env();
+        let ctx = &e.ctx;
+        assert!(!use_grant(ctx, GrantKind::Deploy, at(10, 0)).unwrap());
+        let line = grant(ctx, "deploy", 120, at(10, 0)).unwrap();
+        assert!(line.starts_with("Granted once: deploy, for 120 minutes"), "{line}");
+        assert_eq!(active_grants(ctx, at(10, 1)).unwrap().len(), 1);
+        assert!(
+            !use_grant(ctx, GrantKind::Restart, at(10, 1)).unwrap(),
+            "deploy never covers a restart"
+        );
+        assert!(use_grant(ctx, GrantKind::Deploy, at(10, 1)).unwrap());
+        assert!(!use_grant(ctx, GrantKind::Deploy, at(10, 2)).unwrap(), "used up");
+        grant(ctx, "restart", 30, at(10, 0)).unwrap();
+        assert!(!use_grant(ctx, GrantKind::Restart, at(10, 31)).unwrap(), "expired");
+        assert!(active_grants(ctx, at(10, 31)).unwrap().is_empty());
+        assert!(grant(ctx, "delete", 10, at(10, 0)).is_err());
+        assert!(grant(ctx, "deploy", 0, at(10, 0)).is_err());
+        assert!(grants_text(ctx, at(10, 40)).unwrap().contains("no grants"));
+        grant(ctx, "deploy", 10, at(10, 40)).unwrap();
+        assert!(grants_text(ctx, at(10, 41)).unwrap().starts_with("deploy until "));
     }
 }

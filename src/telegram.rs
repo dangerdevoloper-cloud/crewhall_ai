@@ -30,7 +30,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("status", "", "workers and counts"),
     ("summary", "", "merged today, open, waiting for you"),
     ("waiting", "", "each item that waits for you"),
-    ("mode", "", "show the mode; /mode ask or /mode auto sets it"),
+    ("mode", "", "show the mode; /mode ask or /mode founder sets it"),
+    (
+        "grant",
+        " deploy|restart [minutes]",
+        "let the crew deploy or restart once (default 120 minutes)",
+    ),
     ("task", " <text>", "a new task for the conductor (plain text works too)"),
     ("help", "", "this list"),
 ];
@@ -542,6 +547,17 @@ fn on_text(ctx: &Ctx, send_back: &mut Option<String>, text: &str) -> Result<Vec<
         }
         "/mode" if arg.is_empty() => one(format!("Mode: {}", mode_name(report::load_settings(ctx)?.mode))),
         "/mode" => one(format!("Mode set to {}.", mode_name(report::set_mode(ctx, arg)?))),
+        "/grant" if arg.is_empty() => one("Write /grant deploy or /grant restart, and the minutes if not 120."),
+        "/grant" => {
+            let (kind, minutes) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+            let minutes = match minutes.trim() {
+                "" => crate::guard::GRANT_MINUTES,
+                m => m
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("minutes must be a number, not {m:?}"))?,
+            };
+            one(crate::guard::grant(ctx, kind, minutes, chrono::Local::now())?)
+        }
         "/task" if arg.is_empty() => one("Write the task after /task, or send it as plain text."),
         "/task" => new_task(ctx, arg),
         "/help" | "/start" => one(help()),
@@ -623,10 +639,10 @@ fn push_new(ctx: &Ctx, api: &Api, chat: i64) -> Result<()> {
 
 // ---------- the words ----------
 
-fn mode_name(m: Mode) -> &'static str {
+fn mode_name(m: Mode) -> String {
     match m {
-        Mode::Ask => "ask (you decide)",
-        Mode::Auto => "auto (the conductor decides)",
+        Mode::Ask => "ask (you decide)".into(),
+        Mode::Founder => format!("founder mode ({})", crate::setup::FOUNDER),
     }
 }
 
@@ -1108,20 +1124,57 @@ mod tests {
             json!([
                 text_from(OWNER, 1, "/mode"),
                 text_from(OWNER, 2, "/mode auto"),
-                text_from(OWNER, 3, "/mode maybe")
+                text_from(OWNER, 3, "/mode maybe"),
+                text_from(OWNER, 4, "/mode founder")
             ]),
             None,
         );
         poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
         let t = texts(&fake);
         assert_eq!(t[0], "Mode: ask (you decide)");
-        assert_eq!(t[1], "Mode set to auto (the conductor decides).");
+        let founder = format!("founder mode ({})", crate::setup::FOUNDER);
+        assert_eq!(t[1], format!("Mode set to {founder}."));
         assert!(
-            t[2].starts_with("Could not do that: mode must be ask or auto"),
+            t[2].starts_with("Could not do that: mode must be ask or founder"),
             "{}",
             t[2]
         );
-        assert_eq!(report::load_settings(&e.ctx).unwrap().mode, Mode::Auto);
+        assert_eq!(t[3], format!("Mode set to {founder}."));
+        assert_eq!(report::load_settings(&e.ctx).unwrap().mode, Mode::Founder);
+    }
+
+    // R18a item 3: the owner grants a one-time deploy or restart from the chat.
+    #[test]
+    fn r18a_the_owner_grants_once_from_telegram() {
+        let e = env();
+        let fake = Fake::start(
+            json!([
+                text_from(OWNER, 1, "/grant deploy"),
+                text_from(OWNER, 2, "/grant restart 15"),
+                text_from(OWNER, 3, "/grant delete"),
+                text_from(OWNER, 4, "/grant")
+            ]),
+            None,
+        );
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
+        let t = texts(&fake);
+        assert!(t[0].starts_with("Granted once: deploy, for 120 minutes"), "{}", t[0]);
+        assert!(t[1].starts_with("Granted once: restart, for 15 minutes"), "{}", t[1]);
+        assert!(
+            t[2].starts_with("Could not do that: a grant is for deploy or restart"),
+            "{}",
+            t[2]
+        );
+        assert!(t[3].starts_with("Write /grant deploy or /grant restart"), "{}", t[3]);
+        let kinds: Vec<_> = crate::guard::active_grants(&e.ctx, chrono::Local::now())
+            .unwrap()
+            .into_iter()
+            .map(|g| g.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [crate::model::GrantKind::Deploy, crate::model::GrantKind::Restart]
+        );
     }
 
     #[test]
@@ -1397,7 +1450,7 @@ mod tests {
         assert_eq!(calls[0].1, "setMyCommands");
         let commands = calls[0].2["commands"].as_array().unwrap().clone();
         let names: Vec<&str> = commands.iter().map(|c| c["command"].as_str().unwrap()).collect();
-        assert_eq!(names, ["status", "summary", "waiting", "mode", "task", "help"]);
+        assert_eq!(names, ["status", "summary", "waiting", "mode", "grant", "task", "help"]);
         let help = help();
         for c in &commands {
             let (name, desc) = (c["command"].as_str().unwrap(), c["description"].as_str().unwrap());
@@ -1407,11 +1460,11 @@ mod tests {
                 "/{name} - {desc} is not in /help:\n{help}"
             );
         }
-        // The /help text itself is unchanged.
         assert_eq!(
             help,
             "/status - workers and counts\n/summary - merged today, open, waiting for you\n\
-             /waiting - each item that waits for you\n/mode - show the mode; /mode ask or /mode auto sets it\n\
+             /waiting - each item that waits for you\n/mode - show the mode; /mode ask or /mode founder sets it\n\
+             /grant deploy|restart [minutes] - let the crew deploy or restart once (default 120 minutes)\n\
              /task <text> - a new task for the conductor (plain text works too)\n/help - this list"
         );
 

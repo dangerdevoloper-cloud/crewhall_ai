@@ -7,9 +7,18 @@ use crate::ctx::Ctx;
 use crate::model::{RunState, TaskState};
 use crate::tasks::state_name;
 
-pub fn run(ctx: &Ctx) -> Result<()> {
-    print!("{}", render(ctx)?);
+pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
+    if json {
+        print!("{}", render_json(ctx)?);
+    } else {
+        print!("{}", render(ctx)?);
+    }
     Ok(())
+}
+
+/// The report the console serves at `/api/report`, as JSON: a contract the Claude Code band reads.
+pub fn render_json(ctx: &Ctx) -> Result<String> {
+    Ok(format!("{}\n", serde_json::to_string(&crate::report::build(ctx)?)?))
 }
 
 /// Plain text: a line per worker, the conductor's unread count, then tasks per state.
@@ -157,6 +166,31 @@ mod tests {
             "{counts}"
         );
         assert!(counts.contains("1 merged") && counts.contains("0 accepted"), "{counts}");
+    }
+
+    // R18a item 7: `status --json` is the console's /api/report, the shape the band in Claude Code reads.
+    #[test]
+    fn r18a_status_json_parses_as_the_report() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        write_state(&e.ctx, "ava", RunState::Waiting, "Notification", None).unwrap();
+        update_tasks(&e.ctx, |t| {
+            t.tasks.push(task("R4", "ava", TaskState::Running));
+            Ok(())
+        })
+        .unwrap();
+        post(&e.ctx, note("conductor")).unwrap();
+        let text = render_json(&e.ctx).unwrap();
+        assert!(text.ends_with('\n'));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v, serde_json::to_value(crate::report::build(&e.ctx).unwrap()).unwrap());
+        assert_eq!(v["settings"]["mode"], "ask");
+        assert_eq!(v["workers"][0]["state"], "waiting");
+        assert_eq!(v["workers"][0]["tasks"][0]["id"], "R4");
+        assert_eq!(v["conductor_unread"], 1);
+        crate::report::set_mode(&e.ctx, "founder").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&render_json(&e.ctx).unwrap()).unwrap();
+        assert_eq!(v["settings"]["mode"], "founder");
     }
 
     #[test]

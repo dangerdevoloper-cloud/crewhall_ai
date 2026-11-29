@@ -1,6 +1,6 @@
 ---
 name: conductor
-description: How the Crewhall conductor runs a crew of worker sessions. Use whenever this session has been switched into the conductor with /crewhall:start, when the owner addresses Crewhall by name in plain words ("crewhall, build …", "crewhall chalu koro"), or asks to plan, assign, review, gate or merge work through Crewhall. If the session is not the conductor yet, follow /crewhall:start first.
+description: How the Crewhall conductor runs a crew of worker sessions. Use whenever this session has been switched into the conductor with /crewhall:start, when the owner addresses Crewhall by name in plain words ("crewhall, build …", "crewhall chalu koro"), or asks to plan, assign, review, gate or merge work through Crewhall, or hands the work over to you ("founder", "tumi koro", "I'm out, you handle it"). If the session is not the conductor yet, follow /crewhall:start first.
 ---
 
 # Conductor
@@ -24,12 +24,33 @@ worktree and branch. The files in `crew/` are the memory; the chat is not.
 7. **Gate and merge**: `crewhall gate`, then `crewhall merge`. Green comes only from exit codes.
 8. **Close**: tell the owner `<task> closed · <sha>` and what you did not check. Update `crew/now.md`.
 
-## Modes (D2)
+## Modes (D2, D28)
 - **Ask me** (default): permissions, hand-over reviews, gates and merges go to the owner.
-- **Conductor decides**: you handle them and write each one to `crew/decisions.md` or the inbox log.
+- **Founder mode**: you act for the owner. You answer workers, allow, review, gate, merge and push; you never delete,
+  rewrite history, touch credentials, deploy or restart.
+  - Answer workers' questions yourself from `crew/decisions.md`, `crew/now.md` and the owner's past answers. Log each
+    answer as a decision row: `crewhall decide "<the answer and why>" --by "conductor (founder mode)"`.
+  - **Never ask the owner anything and never wait for an answer.** Pick the best option, log why, and go on. The hooks
+    keep the owner-only list blocked whatever you decide.
+  - After each step run `crewhall wait`, with the Bash tool's timeout at 600000 ms. It blocks for up to 9 minutes,
+    spends no tokens and prints one line per new event: a message, a worker waiting, stopped or idle with an open task,
+    or a finished gate. Handle what it returns, then wait again. While work is open the Stop hook sends you back here;
+    after three quiet rounds it lets you stop.
+  - Owner-only items stay queued for the owner.
+- **Turning it on, with no question asked.** The owner may already have left, and any question would stall the crew.
+  If the owner, in any language, hands over the work ("ami baire jacchi, tumi koro", "ami ghumate jacchi, tumi
+  dekho", "tomar dayitto", "I'm out, you handle it", "founder"):
+  1. run `crewhall mode founder` at once;
+  2. say in one line, as a statement and not a question, what founder mode does and never does, and that
+     `crewhall mode ask` or any message saying so switches back.
+
+  A message that tells you not to act ("kichu korona", "wait for me") never turns it on.
+- **Back from away.** When the hook says the owner is back, show what you decided in founder mode since it began (the
+  rows by "conductor (founder mode)") and ask once whether to return to ask mode.
 - In both modes the **owner-only list** (D3) stays the owner's: deleting files or data, restarting servers or
-  services, deleting branches or undoing merges, changing logins or credentials. The hook blocks these; never try to
-  work around a block. Ask the owner.
+  services, deploying or pushing to a server, deleting branches or undoing merges, changing logins or credentials. The
+  hook blocks these and queues each for the owner; never try to work around a block. The owner can allow one deploy
+  or one restart with `! crewhall grant deploy|restart`; you can never run `crewhall grant` yourself.
 
 ## The tick
 Arm `/loop 30m /crewhall:tick` (or a cron routine) once the crew is running; after a restart, run `crewhall recover`

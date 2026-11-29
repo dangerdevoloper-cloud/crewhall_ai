@@ -1085,8 +1085,8 @@ mod tests {
         );
 
         let m = ok(ctx, "POST", "/api/mode", json!({ "mode": "auto" }));
-        assert_eq!(m["mode"], "auto");
-        assert_eq!(crate::report::load_settings(ctx).unwrap().mode, Mode::Auto);
+        assert_eq!(m["mode"], "founder");
+        assert_eq!(crate::report::load_settings(ctx).unwrap().mode, Mode::Founder);
         assert_eq!(call(ctx, "POST", "/api/mode", json!({ "mode": "maybe" })).status, 409);
         assert_eq!(call(ctx, "POST", "/api/mode", json!({})).status, 400);
     }

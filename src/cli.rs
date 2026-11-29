@@ -51,8 +51,9 @@ pub enum Cmd {
     /// Check a shell command against the owner-only list (D3).
     #[command(subcommand)]
     Guard(GuardCmd),
-    /// One screen: every worker, its state, its task and unread messages. Uses no model.
-    Status,
+    /// One screen: every worker, its state, its task and unread messages. Uses no model. `--json` prints the
+    /// console's report.
+    Status(JsonFlag),
     /// Write crew/tracker.md from the task records.
     Tracker,
 
@@ -105,8 +106,28 @@ pub enum Cmd {
     MainCheck,
     /// Lift the merge freeze once main is green again.
     Unfreeze,
-    /// Show or set who decides: ask (the owner) or auto (the conductor) (D2).
-    Mode { value: Option<String> },
+    /// Show or set who decides: ask (the owner) or founder (the conductor acts for the owner) (D2, D28).
+    Mode {
+        /// ask: the owner decides permissions, reviews, gates and merges. founder (or auto): the conductor acts for
+        /// the owner: answers workers, allows, reviews, gates, merges and pushes; never deletes, rewrites history,
+        /// touches credentials, deploys or restarts.
+        value: Option<String>,
+    },
+    /// Wait, spending no tokens, until something new needs the conductor: a message, a worker waiting, stopped or
+    /// idle with an open task, or a finished gate. One line per event (D28).
+    Wait {
+        #[arg(long, default_value_t = 9, value_parser = clap::value_parser!(u64).range(1..=9))]
+        max_minutes: u64,
+    },
+    /// The owner allows one deploy or one restart, used up by the next such command (D28).
+    Grant {
+        /// deploy or restart
+        kind: String,
+        #[arg(long, default_value_t = 120)]
+        minutes: u64,
+    },
+    /// List the one-time grants not yet used.
+    Grants,
     /// Show today's token use against the budget (D14.3).
     Budget,
     /// Run a command under the heavy-job lock, refusing when the disk is too full.

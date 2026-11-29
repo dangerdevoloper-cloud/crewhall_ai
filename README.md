@@ -74,15 +74,31 @@ releases the merged task's file claims.
 
 `crewhall mode ask` is the default. Permissions, hand-over reviews, gates and merges come to you.
 
-`crewhall mode auto` lets the conductor decide these. It logs every decision it makes.
+`crewhall mode founder` hands the work to the conductor, so you can leave. In founder mode the conductor acts for
+you. It answers workers, allows, reviews, gates, merges and pushes. It never deletes, rewrites history, touches
+credentials, deploys or restarts. (`crewhall mode auto`, the old name, still works.)
+
+- **It does not stall.** It never stops to ask you. It answers from `crew/decisions.md` and your past answers, and logs
+  each answer as a decision "by conductor (founder mode)". Between steps it runs `crewhall wait`, which blocks for up
+  to 9 minutes, spends no tokens, and returns at the next message, waiting worker or finished gate.
+- **Turning it on.** Say you are leaving, in any words ("I'm out, you handle it", "ami baire jacchi, tumi koro"). The
+  conductor switches to founder mode without asking.
+- **Turning it off.** `crewhall mode ask`, or tell it so.
+- **When you come back.** Your first message gets you a list of what it decided while you were away.
 
 In both modes, some things stay **yours only**. No conductor or worker can do them. A hook blocks each one and sends
 it to you as an "only you" item:
 
 - deleting files, data or databases
 - restarting servers or services
+- deploying or pushing to a server (`vercel --prod`, `fly deploy`, `kubectl apply`, `terraform apply`,
+  `npm publish`, `docker push`, `rsync`/`scp` to a host, a remote command over `ssh`, …)
 - deleting branches or undoing merges (force-push, `reset --hard`, revert, rebase, history rewrite)
 - changing logins or credentials (`.env`, passwords, tokens, keys)
+
+To let one deploy or one restart through, grant it yourself: `! crewhall grant deploy` at the Claude Code prompt, in
+a terminal, or `/grant deploy` in Telegram. The next deploy within 120 minutes (`--minutes N`) is allowed, then the
+grant is used up; `crewhall grants` lists them. A deploy grant never covers a restart. No agent can grant itself.
 
 Workers also cannot push main. A git pre-push hook refuses any push to main that does not come from `crewhall merge`.
 
