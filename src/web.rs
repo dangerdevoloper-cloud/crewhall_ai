@@ -19,8 +19,11 @@ use std::sync::LazyLock;
 use crate::cli::{AssignArgs, CrewAddArgs, GateArgs, LaunchArgs, NotepadArgs, SendBackArgs, TaskRef};
 use crate::ctx::Ctx;
 use crate::launch::Tools;
-use crate::model::{GateResult, Message, MessageKind};
+use crate::model::{ConductorSession, GateResult, Message, MessageKind};
 use crate::{brief, core, crew, gate, launch, report, store, tasks};
+
+#[path = "transcript.rs"]
+mod transcript;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
@@ -253,6 +256,7 @@ fn api(ctx: &Ctx, tools: &Tools, method: &str, path: &str, q: &Query, body: &[u8
         ("PUT", "/api/file") => put_file(ctx, q.need("path")?, parse::<TextBody>(body)?.text),
         ("GET", "/api/search") => to_json(search(ctx, q.need("q")?)?),
         ("GET", "/api/decisions") => to_json(decisions(&read_decisions(ctx)?)),
+        ("GET", "/api/conductor") => conductor_feed(ctx, q.get("after")),
         ("POST", "/api/decisions/confirm") => {
             confirm(ctx, &parse::<IdBody>(body)?.id)?;
             done()
@@ -358,6 +362,28 @@ fn api(ctx: &Ctx, tools: &Tools, method: &str, path: &str, q: &Query, body: &[u8
         }
         _ => Err(Fail(404, format!("no route {method} {path}"))),
     }
+}
+
+// ---------- the conductor's conversation ----------
+
+/// The conductor's transcript entries after byte `after` (D26). The page starts again when `session` changes or
+/// `reset` is true.
+fn conductor_feed(ctx: &Ctx, after: Option<&str>) -> Answer {
+    let after: u64 = match after {
+        Some(n) => n
+            .parse()
+            .map_err(|_| bad(format!("after must be a byte offset, not {n:?}")))?,
+        None => 0,
+    };
+    let path = ctx.run_dir().join("conductor.json");
+    if !path.exists() {
+        return Ok(json!({ "entries": [], "note": "the conductor has not started yet" }));
+    }
+    let text = fs::read_to_string(&path).map_err(|e| internal(anyhow!("reading {}: {e}", path.display())))?;
+    let c: ConductorSession =
+        serde_json::from_str(&text).map_err(|e| internal(anyhow!("parsing {}: {e}", path.display())))?;
+    let feed = transcript::read_after(Path::new(&c.transcript), after).map_err(internal)?;
+    Ok(json!({ "entries": feed.entries, "next": feed.next, "reset": feed.reset, "session": c.session_id }))
 }
 
 // ---------- query strings ----------
@@ -829,6 +855,7 @@ mod tests {
     use crate::model::{Message, MessageKind, Mode, SessionRecord, Sessions, Task, TaskState, Worker};
     use serde_json::{Value, json};
     use std::fs;
+    use std::io::Write;
 
     const PORT: u16 = 7420;
     /// Claude Code's free input line between its two rules.
@@ -1392,5 +1419,66 @@ mod tests {
             assert_eq!((r.status, r.content_type), (200, ct), "{url}");
             assert_eq!(r.body, body.as_bytes(), "{url}");
         }
+    }
+
+    #[test]
+    fn the_conductor_feed_waits_for_conductor_json_then_reads_only_new_entries() {
+        let e = env();
+        let ctx = &e.ctx;
+        let none = ok(ctx, "GET", "/api/conductor?after=0", Value::Null);
+        assert_eq!(
+            none,
+            json!({ "entries": [], "note": "the conductor has not started yet" })
+        );
+
+        let line = |kind: &str, text: &str, at: &str| {
+            format!(
+                "{}\n",
+                json!({ "type": kind, "message": { "content": [{ "type": "text", "text": text }] }, "timestamp": at })
+            )
+        };
+        let path = ctx.root.parent().unwrap().join("s1.jsonl");
+        fs::write(&path, line("user", "Build the settings page", "2026-11-29T05:00:00Z")).unwrap();
+        let conductor = json!({ "session_id": "s1", "transcript": path, "updated": "2026-11-29T05:00:00Z" });
+        store::write_json(&ctx.run_dir().join("conductor.json"), &conductor).unwrap();
+
+        let first = ok(ctx, "GET", "/api/conductor", Value::Null);
+        assert_eq!(
+            first["entries"],
+            json!([{ "at": "2026-11-29T05:00:00Z", "who": "owner", "text": "Build the settings page" }])
+        );
+        assert_eq!(first["session"], "s1");
+        assert_eq!(first["reset"], false);
+        let next = first["next"].as_u64().unwrap();
+        assert_eq!(next, fs::metadata(&path).unwrap().len());
+
+        let more = line("assistant", "Set token=abc123 for the bot", "2026-11-29T05:00:05Z");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(more.as_bytes())
+            .unwrap();
+        let second = ok(ctx, "GET", &format!("/api/conductor?after={next}"), Value::Null);
+        assert_eq!(
+            second["entries"],
+            json!([{ "at": "2026-11-29T05:00:05Z", "who": "conductor", "text": "Set token=••• for the bot" }])
+        );
+        let at_end = ok(
+            ctx,
+            "GET",
+            &format!("/api/conductor?after={}", second["next"]),
+            Value::Null,
+        );
+        assert_eq!(at_end["entries"], json!([]));
+
+        refused(&call(ctx, "GET", "/api/conductor?after=soon", Value::Null), 400);
+
+        // A hook event without a session id still names the transcript.
+        let no_id = json!({ "session_id": null, "transcript": path, "updated": "2026-11-29T05:01:00Z" });
+        store::write_json(&ctx.run_dir().join("conductor.json"), &no_id).unwrap();
+        let r = ok(ctx, "GET", "/api/conductor", Value::Null);
+        assert_eq!(r["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(r["session"], Value::Null);
     }
 }

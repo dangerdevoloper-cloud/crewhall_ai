@@ -47,6 +47,8 @@ pub(crate) struct Tools {
     ready: Duration,
     /// Pause between screen checks and after each key.
     poll: Duration,
+    /// Where `grid --open` opens its window; none in VS Code or when no terminal program is found.
+    terminal: Option<Terminal>,
 }
 
 impl Tools {
@@ -59,12 +61,19 @@ impl Tools {
             Some(p) if !p.is_empty() => PathBuf::from(p),
             _ => PathBuf::from("claude"),
         };
+        let desktop = Desktop {
+            vscode: std::env::var("TERM_PROGRAM").is_ok_and(|v| v == "vscode"),
+            wsl_distro: std::env::var("WSL_DISTRO_NAME").ok().filter(|d| !d.is_empty()),
+            macos: cfg!(target_os = "macos"),
+            path: std::env::var_os("PATH").unwrap_or_default(),
+        };
         Ok(Tools {
             tmux,
             claude,
             exe: std::env::current_exe().context("finding the crewhall binary")?,
             ready: Duration::from_secs(60),
             poll: Duration::from_millis(500),
+            terminal: choose_terminal(&desktop),
         })
     }
 
@@ -105,9 +114,16 @@ impl Tools {
         self.tmux(&["capture-pane", "-p", "-t", target])
     }
 
-    /// True when the exact target names a live window.
+    /// True when the exact target (`=session:=window`) names a live window. tmux 3.4 answers `display-message`
+    /// for a missing window with the current one and exits 0, so the names it answers with must match.
     fn alive(&self, target: &str) -> bool {
-        self.tmux_ok(&["display-message", "-p", "-t", target, "#{window_id}"])
+        let want = target
+            .split(':')
+            .map(|p| p.trim_start_matches('='))
+            .collect::<Vec<_>>()
+            .join(":");
+        self.tmux(&["display-message", "-p", "-t", target, "#{session_name}:#{window_name}"])
+            .is_ok_and(|got| got.trim_end_matches('\n') == want)
     }
 }
 
@@ -134,9 +150,13 @@ fn output(mut c: Command) -> Result<String> {
 }
 
 fn on_path(name: &str) -> Option<PathBuf> {
+    find_on(&std::env::var_os("PATH")?, name)
+}
+
+/// The first executable `name` in the directories of a PATH-style list.
+fn find_on(path: &OsStr, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    std::env::split_paths(path)
         .map(|d| d.join(name))
         .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
@@ -671,46 +691,285 @@ fn strip_ansi(s: &str) -> String {
     re.replace_all(s, "").replace('\r', "")
 }
 
-pub fn grid(ctx: &Ctx) -> Result<()> {
-    grid_with(ctx, &Tools::from_env()?)
+// ---------- grid ----------
+
+/// The Conclave Obsidian colours of `web/app.css`, as tmux takes them.
+const HAIRLINE: &str = "#2e2a26";
+const HAIR2: &str = "#4a443d";
+const SURFACE: &str = "#1a1816";
+const MUTED: &str = "#a69d90";
+const GOLD: &str = "#c9a96e";
+const WAITING: &str = "#e8a066";
+/// The worker colours `--a1` to `--a8`, by slot.
+const AGENT: [&str; 8] = [
+    "#d8bf8a", "#9cc0a6", "#dc9e90", "#8db7bf", "#e0b25c", "#bda6c8", "#d6d0c4", "#cc8f63",
+];
+/// How often tmux runs `grid --refresh` for the status line and the pane titles, in seconds.
+const REFRESH_SECS: &str = "5";
+
+/// How `grid --open` opens a terminal window, chosen from a [`Desktop`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Terminal {
+    /// WSL: a new Windows Terminal window running tmux in this distro.
+    Wt { program: PathBuf, distro: String },
+    /// macOS: Terminal, told through AppleScript.
+    Osascript(PathBuf),
+    /// A Linux terminal and the flag that comes before the command it runs.
+    Run { program: PathBuf, flag: &'static str },
+}
+
+/// What the terminal is chosen from; read from the environment only in [`Tools::from_env`].
+pub(crate) struct Desktop {
+    /// `TERM_PROGRAM=vscode`: VS Code's own terminal, where the owner attaches by hand.
+    pub(crate) vscode: bool,
+    /// `WSL_DISTRO_NAME`.
+    pub(crate) wsl_distro: Option<String>,
+    pub(crate) macos: bool,
+    pub(crate) path: std::ffi::OsString,
+}
+
+/// Linux terminals in the order they are tried, each with the flag before the command.
+const LINUX_TERMINALS: [(&str, &str); 4] = [
+    ("x-terminal-emulator", "-e"),
+    ("gnome-terminal", "--"),
+    ("konsole", "-e"),
+    ("xterm", "-e"),
+];
+
+pub(crate) fn choose_terminal(d: &Desktop) -> Option<Terminal> {
+    if d.vscode {
+        return None;
+    }
+    if let Some(distro) = &d.wsl_distro
+        && let Some(program) = find_on(&d.path, "wt.exe")
+    {
+        return Some(Terminal::Wt {
+            program,
+            distro: distro.clone(),
+        });
+    }
+    if d.macos {
+        return find_on(&d.path, "osascript").map(Terminal::Osascript);
+    }
+    LINUX_TERMINALS
+        .iter()
+        .find_map(|&(name, flag)| find_on(&d.path, name).map(|program| Terminal::Run { program, flag }))
+}
+
+pub fn grid(ctx: &Ctx, open: bool, refresh: bool) -> Result<()> {
+    let t = Tools::from_env()?;
+    if refresh {
+        return refresh_to(ctx, &t, &mut std::io::stdout());
+    }
+    grid_to(ctx, &t, open, &mut std::io::stdout())
 }
 
 /// A `grid` window with one tiled pane per worker window. Each pane attaches a view session grouped with the
-/// worker's session, showing that window, so the worker windows themselves are never moved or closed.
-fn grid_with(ctx: &Ctx, t: &Tools) -> Result<()> {
+/// worker's session, showing that window, so the worker windows themselves are never moved or closed. With
+/// `open`, a new terminal window is attached to it, or the one command to attach is printed when there is none.
+fn grid_to(ctx: &Ctx, t: &Tools, open: bool, out: &mut dyn Write) -> Result<()> {
     let tmux = t.tmux_program()?.to_string_lossy().into_owned();
     let session = report::load_settings(ctx)?.tmux_session;
-    let targets: Vec<String> = sessions(ctx)?
+    let windows: Vec<(String, String)> = sessions(ctx)?
         .sessions
         .into_iter()
-        .filter_map(|r| r.tmux_target)
-        .filter(|target| t.alive(&exact(target)))
+        .filter_map(|r| r.tmux_target.map(|target| (r.worker, target)))
+        .filter(|(_, target)| t.alive(&exact(target)))
         .collect();
-    if targets.is_empty() {
+    if windows.is_empty() {
         bail!("no worker windows to show: launch a worker first");
     }
     let grid = exact(&format!("{session}:grid"));
     if t.alive(&grid) {
         t.tmux(&["kill-window", "-t", &grid])?;
     }
-    for (i, target) in targets.iter().enumerate() {
+    for (i, (worker, target)) in windows.iter().enumerate() {
         let (s, win) = target.split_once(':').context("a tmux target is session:window")?;
         let view = format!("{s}-view-{win}");
         if !t.tmux_ok(&["has-session", "-t", &format!("={view}")]) {
             t.tmux(&["new-session", "-d", "-s", &view, "-t", &format!("={s}")])?;
-            t.tmux(&["set-option", "-t", &format!("={view}"), "status", "off"])?;
+            // `set-option -t` takes a pane target: tmux 3.4 finds `=name:` but not `=name`.
+            t.tmux(&["set-option", "-t", &format!("={view}:"), "status", "off"])?;
         }
         t.tmux(&["select-window", "-t", &exact(&format!("{view}:{win}"))])?;
-        let attach = ["env", "-u", "TMUX", tmux.as_str(), "attach", "-t", &format!("={view}")];
-        if i == 0 {
-            let head = ["new-window", "-d", "-t", &format!("={session}:"), "-n", "grid"];
-            t.tmux(&[&head[..], &attach[..]].concat())?;
+        let into = format!("={session}:");
+        let head = if i == 0 {
+            vec!["new-window", "-d", "-t", &into, "-n", "grid"]
         } else {
-            t.tmux(&[&["split-window", "-t", grid.as_str()][..], &attach[..]].concat())?;
+            vec!["split-window", "-t", &grid]
+        };
+        let view_target = format!("={view}");
+        let attach = ["env", "-u", "TMUX", &tmux, "attach", "-t", &view_target];
+        let pane = t.tmux(&[&head[..], &["-P", "-F", "#{pane_id}"], &attach[..]].concat())?;
+        if i > 0 {
             t.tmux(&["select-layout", "-t", &grid, "tiled"])?;
         }
+        t.tmux(&["set-option", "-p", "-t", pane.trim(), "@crewhall_worker", worker])?;
     }
-    println!("grid ready: tmux attach -t {session}, window grid");
+    style_grid(ctx, t, &session, &grid)?;
+    paint(ctx, t, &grid)?;
+    if !open {
+        writeln!(out, "grid ready: tmux attach -t {session}, window grid")?;
+        return Ok(());
+    }
+    let Some(term) = &t.terminal else {
+        // Quoted: zsh would read an unquoted word that starts with `=` as a command's path.
+        writeln!(out, "tmux attach -t {}", sh_quote(&format!("={session}:grid")))?;
+        return Ok(());
+    };
+    let mut c = open_command(term, Path::new(&tmux), &session);
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env_remove("TMUX");
+    let program = c.get_program().to_string_lossy().into_owned();
+    // Not waited for: xterm and konsole run until their window closes.
+    c.spawn().with_context(|| format!("starting {program}"))?;
+    writeln!(out, "grid opened in a new {program} window")?;
+    Ok(())
+}
+
+/// The command that opens a terminal window attached to the grid. No login shell reads the target: `wsl.exe
+/// --exec` runs tmux directly, and Terminal's shell gets it quoted.
+fn open_command(term: &Terminal, tmux: &Path, session: &str) -> Command {
+    let tmux = tmux.to_string_lossy();
+    let target = format!("={session}:grid");
+    match term {
+        Terminal::Wt { program, distro } => command(
+            program,
+            &[
+                "-w", "new", "wsl.exe", "-d", distro, "--exec", &tmux, "attach", "-t", &target,
+            ],
+        ),
+        Terminal::Osascript(program) => {
+            let line = format!("{} attach -t {}", sh_quote(&tmux), sh_quote(&target));
+            let quoted = line.replace('\\', r"\\").replace('"', "\\\"");
+            let run = format!("tell application \"Terminal\" to do script \"{quoted}\"");
+            command(
+                program,
+                &["-e", run.as_str(), "-e", "tell application \"Terminal\" to activate"],
+            )
+        }
+        Terminal::Run { program, flag } => command(program, &[flag, &*tmux, "attach", "-t", &target]),
+    }
+}
+
+/// Chain tmux commands with `;` so one tmux process runs them all.
+fn chain(commands: Vec<Vec<String>>) -> Vec<String> {
+    commands.join(&";".to_string())
+}
+
+/// Pane titles on the top border in the worker's colour, borders in the hairline colour (a waiting worker's in
+/// the waiting colour), and the crew's status line, which tmux refreshes by running `grid --refresh`. The status
+/// line belongs to the tmux session, so the worker windows show it too.
+fn style_grid(ctx: &Ctx, t: &Tools, session: &str, grid: &str) -> Result<()> {
+    let job = format!(
+        "cd {} && {} grid --refresh",
+        sh_quote(&ctx.root.to_string_lossy()),
+        sh_quote(&t.exe.to_string_lossy())
+    );
+    let status = format!(
+        "#[align=left,fg={GOLD}] ◆ Crewhall #({job})#[fg={HAIR2}] │ #[fg={MUTED}]click a pane or Ctrl-b + arrow to move · Ctrl-b z to zoom one"
+    );
+    let border = "fg=#{@crewhall_border}".to_string();
+    let s = format!("={session}:");
+    let set = |scope: &[&str], target: &str, name: &str, value: String| {
+        let mut c = vec!["set-option".to_string()];
+        c.extend(scope.iter().map(|a| a.to_string()));
+        c.extend(["-t".into(), target.into(), name.into(), value]);
+        c
+    };
+    t.tmux(&chain(vec![
+        set(&["-w"], grid, "pane-border-status", "top".into()),
+        set(
+            &["-w"],
+            grid,
+            "pane-border-format",
+            "#[fg=#{@crewhall_fg}] #{@crewhall_title} #[default]".into(),
+        ),
+        set(&["-w"], grid, "pane-border-style", border.clone()),
+        set(&["-w"], grid, "pane-active-border-style", border),
+        set(&[], &s, "status-style", format!("bg={SURFACE},fg={MUTED}")),
+        set(&[], &s, "status-interval", REFRESH_SECS.into()),
+        set(&[], &s, "status-format[0]", status),
+    ]))?;
+    Ok(())
+}
+
+/// Each grid pane's title (`<slot> <Name> · <task> · <state>`) and colours, from the crew's files, in one tmux call.
+fn paint(ctx: &Ctx, t: &Tools, grid: &str) -> Result<()> {
+    let panes = t.tmux(&["list-panes", "-t", grid, "-F", "#{pane_id} #{@crewhall_worker}"])?;
+    let crew = core::load_crew(ctx)?;
+    let tasks = core::load_tasks(ctx)?;
+    let mut sets = vec![];
+    for (pane, id) in panes.lines().filter_map(|l| l.trim().split_once(' ')) {
+        let Some(slot) = crew.workers.iter().position(|w| w.id == id) else {
+            continue;
+        };
+        let w = &crew.workers[slot];
+        let task = tasks
+            .tasks
+            .iter()
+            .find(|t| t.worker == w.id && t.state != TaskState::Merged)
+            .map_or("no task", |t| t.id.as_str());
+        let state = core::read_state(ctx, &w.id)?.map(|s| s.state);
+        let word = match state {
+            Some(RunState::Busy) => "working",
+            Some(RunState::Waiting) => "waiting",
+            Some(RunState::Idle) => "idle",
+            Some(RunState::Limit) => "usage limit",
+            Some(RunState::Stopped) => "stopped",
+            None => "unknown",
+        };
+        let border = if state == Some(RunState::Waiting) {
+            WAITING
+        } else {
+            HAIRLINE
+        };
+        let title = format!("{} {} · {task} · {word}", slot + 1, w.name);
+        for (name, value) in [
+            ("@crewhall_title", title.as_str()),
+            ("@crewhall_fg", AGENT[slot % AGENT.len()]),
+            ("@crewhall_border", border),
+        ] {
+            sets.push(["set-option", "-p", "-t", pane, name, value].map(String::from).to_vec());
+        }
+    }
+    if !sets.is_empty() {
+        t.tmux(&chain(sets))?;
+    }
+    Ok(())
+}
+
+/// What tmux runs for the status line: repaint the grid's panes and print the crew summary on one line (who
+/// decides, waiting workers, and the task counts from `crewhall status`), styled for tmux.
+fn refresh_to(ctx: &Ctx, t: &Tools, out: &mut dyn Write) -> Result<()> {
+    let settings = report::load_settings(ctx)?;
+    let grid = exact(&format!("{}:grid", settings.tmux_session));
+    if t.tmux.is_some() && t.alive(&grid) {
+        paint(ctx, t, &grid)?;
+    }
+    let mode = if serde_json::to_value(settings.mode)? == "ask" {
+        "ask me"
+    } else {
+        "founder"
+    };
+    let mut waiting = 0;
+    for w in core::load_crew(ctx)?.workers {
+        if core::read_state(ctx, &w.id)?.is_some_and(|s| s.state == RunState::Waiting) {
+            waiting += 1;
+        }
+    }
+    let status = crate::status::render(ctx)?;
+    let tasks = status
+        .lines()
+        .find_map(|l| l.strip_prefix("tasks: "))
+        .unwrap_or("no tasks");
+    let wait_fg = if waiting > 0 { WAITING } else { MUTED };
+    writeln!(
+        out,
+        "#[fg={GOLD}]{mode}#[fg={HAIR2}] │ #[fg={wait_fg}]{waiting} waiting#[fg={HAIR2}] │ #[fg={MUTED}]{tasks}"
+    )?;
     Ok(())
 }
 
@@ -805,9 +1064,11 @@ pub(crate) mod testing {
     }
 
     /// Fake tmux: logs each call (NUL-separated args) to calls/NNNN; `has-session` succeeds when `session` exists;
-    /// `list-windows` prints `windows`; `display-message` prints `alive` or fails without it; `capture-pane` prints
-    /// screens/1, screens/2, ... (the last one repeats) or fails when `dead` exists. Fake claude logs its cwd, args
-    /// and CREWHALL_WORKER, and prints what `--bg` and `logs` print.
+    /// `list-windows` prints `windows`; `display-message` fails without `alive`, and otherwise prints the target's
+    /// names when asked for them (every window is live) or else `alive`; `capture-pane` prints
+    /// screens/1, screens/2, ... (the last one repeats) or fails when `dead` exists; `new-window -P` and
+    /// `split-window -P` print `%<call number>` as the new pane's id; `list-panes` prints `panes`. Fake claude logs
+    /// its cwd, args and CREWHALL_WORKER, and prints what `--bg` and `logs` print.
     pub(crate) fn fake(e: &Env, screens: &[&str]) -> Fake {
         let dir = e.ctx.root.parent().unwrap().join("fake");
         fs::create_dir_all(dir.join("calls")).unwrap();
@@ -827,7 +1088,11 @@ printf '%s\0' "$@" > "$d/calls/$(printf %04d "$n")"
 case "$1" in
   has-session) [ -e "$d/session" ] || exit 1 ;;
   list-windows) [ -e "$d/windows" ] && cat "$d/windows" ;;
-  display-message) [ -e "$d/alive" ] || exit 1; cat "$d/alive" ;;
+  display-message)
+    [ -e "$d/alive" ] || exit 1
+    if [ "$5" = '#{{session_name}}:#{{window_name}}' ]; then printf '%s\n' "$4" | tr -d '='; else cat "$d/alive"; fi ;;
+  new-window|split-window) case " $* " in *" -P "*) echo "%$n" ;; esac ;;
+  list-panes) [ -e "$d/panes" ] && cat "$d/panes" ;;
   capture-pane)
     [ -e "$d/dead" ] && exit 1
     i=$(cat "$d/cap" 2>/dev/null || echo 0); i=$((i+1)); echo "$i" > "$d/cap"
@@ -880,6 +1145,7 @@ exit 0
             exe: PathBuf::from("/nonexistent/crewhall"),
             ready: Duration::from_millis(50),
             poll: Duration::from_millis(5),
+            terminal: None,
         }
     }
 
@@ -891,10 +1157,31 @@ exit 0
                 exe: PathBuf::from("/opt/crew hall/crewhall"),
                 ready: Duration::from_secs(2),
                 poll: Duration::from_millis(5),
+                terminal: None,
             }
         }
         pub(crate) fn touch(&self, name: &str, body: &str) {
             fs::write(self.dir.join(name), body).unwrap();
+        }
+        /// A fake terminal program that records its arguments in `term.args` and exits.
+        pub(crate) fn terminal(&self) -> PathBuf {
+            let path = self.dir.join("term");
+            let d = self.dir.display();
+            let body =
+                format!("#!/bin/sh\nprintf '%s\\0' \"$@\" > '{d}/term.tmp' && mv '{d}/term.tmp' '{d}/term.args'\n");
+            script(&path, &body);
+            path
+        }
+        /// The fake terminal's arguments once it has run (it is not waited for), cleared for the next run.
+        pub(crate) fn terminal_args(&self) -> Vec<String> {
+            let p = self.dir.join("term.args");
+            let start = Instant::now();
+            while !p.exists() && start.elapsed() < Duration::from_secs(5) {
+                sleep(Duration::from_millis(10));
+            }
+            let args = nul_split(&fs::read_to_string(&p).unwrap());
+            fs::remove_file(&p).unwrap();
+            args
         }
         pub(crate) fn calls(&self) -> Vec<Vec<String>> {
             let mut names: Vec<_> = fs::read_dir(self.dir.join("calls"))
@@ -1472,7 +1759,7 @@ mod tests {
         let f = fake(&e, &[]);
         f.touch("alive", "claude\n");
         record(&e, Some("crewhall:eve"), None);
-        grid_with(&e.ctx, &f.tools(true)).unwrap();
+        grid_to(&e.ctx, &f.tools(true), false, &mut Vec::new()).unwrap();
         let calls = f.calls();
         for c in &calls {
             assert!(!["join-pane", "move-pane", "swap-pane", "move-window", "break-pane"].contains(&c[0].as_str()));
@@ -1483,6 +1770,258 @@ mod tests {
         let new = calls.iter().find(|c| c[0] == "new-window").unwrap();
         assert_eq!(after(new, "-n"), "grid");
         assert!(new.iter().any(|a| a == "attach"));
+    }
+
+    /// The tmux calls chained with `;` in one invocation, each as its own argument list.
+    fn chained(calls: &[Vec<String>]) -> Vec<Vec<String>> {
+        calls
+            .iter()
+            .flat_map(|c| c.split(|a| a == ";").map(|p| p.to_vec()).collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn option<'a>(calls: &'a [Vec<String>], target: &str, name: &str) -> Option<&'a str> {
+        calls
+            .iter()
+            .find(|c| c[0] == "set-option" && after(c, "-t") == target && c[c.len() - 2] == name)
+            .map(|c| c[c.len() - 1].as_str())
+    }
+
+    #[test]
+    fn the_grid_has_titled_panes_a_waiting_border_and_the_crew_status_line() {
+        let e = env();
+        eve(&e);
+        core::write_state(&e.ctx, "eve", RunState::Waiting, "PermissionRequest", None).unwrap();
+        let f = fake(&e, &[]);
+        f.touch("alive", "claude\n");
+        record(&e, Some("crewhall:eve"), None);
+        let mut out = Vec::new();
+        grid_to(&e.ctx, &f.tools(true), false, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "grid ready: tmux attach -t crewhall, window grid\n"
+        );
+        // The new pane (the fake prints its id) is marked with its worker, so a refresh finds it again.
+        let at = f.calls().iter().position(|c| c[0] == "new-window").unwrap();
+        let pane = format!("%{at}");
+        let calls = chained(&f.calls());
+        assert_eq!(option(&calls, &pane, "@crewhall_worker"), Some("eve"));
+        let grid = "=crewhall:=grid";
+        assert_eq!(option(&calls, grid, "pane-border-status"), Some("top"));
+        assert!(
+            option(&calls, grid, "pane-border-format")
+                .unwrap()
+                .contains("#{@crewhall_title}")
+        );
+        assert_eq!(
+            option(&calls, grid, "pane-border-style"),
+            Some("fg=#{@crewhall_border}")
+        );
+        assert_eq!(
+            option(&calls, grid, "pane-active-border-style"),
+            Some("fg=#{@crewhall_border}")
+        );
+        let status = option(&calls, "=crewhall:", "status-format[0]").unwrap();
+        let root = sh_quote(&e.ctx.root.to_string_lossy());
+        assert!(
+            status.contains(&format!("#(cd {root} && '/opt/crew hall/crewhall' grid --refresh)")),
+            "{status}"
+        );
+        assert_eq!(
+            option(&calls, "=crewhall:", "status-style"),
+            Some("bg=#1a1816,fg=#a69d90")
+        );
+
+        // The fake listed no panes while the grid was built; once it lists the marked pane, a refresh paints it.
+        f.touch("panes", &format!("{pane} eve\n"));
+        let mut out = Vec::new();
+        refresh_to(&e.ctx, &f.tools(true), &mut out).unwrap();
+        let calls = chained(&f.calls());
+        assert_eq!(option(&calls, &pane, "@crewhall_title"), Some("1 Eve · R5 · waiting"));
+        assert_eq!(option(&calls, &pane, "@crewhall_border"), Some(WAITING));
+        assert_eq!(option(&calls, &pane, "@crewhall_fg"), Some(AGENT[0]));
+    }
+
+    #[test]
+    fn refresh_repaints_the_panes_without_rebuilding_and_prints_the_crew_summary() {
+        let e = env();
+        eve(&e);
+        core::write_state(&e.ctx, "eve", RunState::Busy, "PreToolUse", None).unwrap();
+        let f = fake(&e, &[]);
+        f.touch("alive", "grid\n");
+        f.touch("panes", "%7 eve\n%8 gone\n");
+        let mut out = Vec::new();
+        refresh_to(&e.ctx, &f.tools(true), &mut out).unwrap();
+        let calls = chained(&f.calls());
+        for c in &calls {
+            assert!(
+                ["display-message", "list-panes", "set-option"].contains(&c[0].as_str()),
+                "{c:?}"
+            );
+        }
+        assert_eq!(option(&calls, "%7", "@crewhall_title"), Some("1 Eve · R5 · working"));
+        assert_eq!(option(&calls, "%7", "@crewhall_border"), Some(HAIRLINE));
+        assert_eq!(
+            option(&calls, "%8", "@crewhall_title"),
+            None,
+            "a pane of no worker is left alone"
+        );
+        let line = String::from_utf8(out).unwrap();
+        assert!(line.contains("ask me"), "{line}");
+        assert!(line.contains("0 waiting"), "{line}");
+        assert!(line.contains("1 running"), "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
+
+        // With no grid window there is nothing to paint, and the line is still printed.
+        fs::remove_file(f.dir.join("alive")).unwrap();
+        let before = f.calls().len();
+        let mut out = Vec::new();
+        refresh_to(&e.ctx, &f.tools(true), &mut out).unwrap();
+        assert!(f.calls()[before..].iter().all(|c| c[0] == "display-message"));
+        assert!(!out.is_empty());
+    }
+
+    fn bin(dir: &Path, names: &[&str]) -> std::ffi::OsString {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).unwrap();
+        for n in names {
+            let p = dir.join(n);
+            fs::write(&p, "").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir.as_os_str().to_owned()
+    }
+
+    #[test]
+    fn grid_open_chooses_the_terminal_for_each_environment() {
+        let e = env();
+        let base = e.ctx.root.parent().unwrap().join("bins");
+        let desk = |vscode, distro: Option<&str>, macos, names: &[&str], dir: &str| Desktop {
+            vscode,
+            wsl_distro: distro.map(String::from),
+            macos,
+            path: bin(&base.join(dir), names),
+        };
+        let all = [
+            "wt.exe",
+            "osascript",
+            "x-terminal-emulator",
+            "gnome-terminal",
+            "konsole",
+            "xterm",
+        ];
+        let at = |dir: &str, n: &str| base.join(dir).join(n);
+
+        assert_eq!(choose_terminal(&desk(true, Some("Ubuntu"), false, &all, "a")), None);
+        assert_eq!(
+            choose_terminal(&desk(false, Some("Ubuntu"), false, &all, "a")),
+            Some(Terminal::Wt {
+                program: at("a", "wt.exe"),
+                distro: "Ubuntu".into()
+            })
+        );
+        assert_eq!(
+            choose_terminal(&desk(false, None, true, &all, "a")),
+            Some(Terminal::Osascript(at("a", "osascript")))
+        );
+        assert_eq!(
+            choose_terminal(&desk(false, None, false, &all, "a")),
+            Some(Terminal::Run {
+                program: at("a", "x-terminal-emulator"),
+                flag: "-e"
+            })
+        );
+        assert_eq!(
+            choose_terminal(&desk(false, None, false, &["xterm", "gnome-terminal"], "b")),
+            Some(Terminal::Run {
+                program: at("b", "gnome-terminal"),
+                flag: "--"
+            })
+        );
+        assert_eq!(
+            choose_terminal(&desk(false, None, false, &["xterm", "konsole"], "c")),
+            Some(Terminal::Run {
+                program: at("c", "konsole"),
+                flag: "-e"
+            })
+        );
+        // WSL without Windows Terminal falls back to a Linux terminal (WSLg).
+        assert_eq!(
+            choose_terminal(&desk(false, Some("Ubuntu"), false, &["xterm"], "d")),
+            Some(Terminal::Run {
+                program: at("d", "xterm"),
+                flag: "-e"
+            })
+        );
+        assert_eq!(choose_terminal(&desk(false, None, false, &[], "e")), None);
+    }
+
+    /// `grid --open` with a fake terminal program; returns what the terminal was started with.
+    fn open_with(e: &Env, f: &Fake, term: impl Fn(PathBuf) -> Terminal) -> (Vec<String>, String) {
+        let program = f.terminal();
+        let mut t = f.tools(true);
+        t.terminal = Some(term(program));
+        let mut out = Vec::new();
+        grid_to(&e.ctx, &t, true, &mut out).unwrap();
+        (f.terminal_args(), String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn grid_open_starts_the_chosen_terminal_attached_to_the_grid() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[]);
+        f.touch("alive", "claude\n");
+        record(&e, Some("crewhall:eve"), None);
+        let tmux = f.tmux.to_string_lossy().into_owned();
+        let attach = |pre: &[&str]| -> Vec<String> {
+            pre.iter()
+                .map(|s| s.to_string())
+                .chain([tmux.clone(), "attach".into(), "-t".into(), "=crewhall:grid".into()])
+                .collect()
+        };
+
+        let (args, out) = open_with(&e, &f, |program| Terminal::Wt {
+            program,
+            distro: "Ubuntu".into(),
+        });
+        // `--exec`, not `--`: no login shell, so zsh never reads `=crewhall` as a command path.
+        assert_eq!(args, attach(&["-w", "new", "wsl.exe", "-d", "Ubuntu", "--exec"]));
+        assert!(out.contains("opened"), "{out}");
+
+        let (args, _) = open_with(&e, &f, |program| Terminal::Run { program, flag: "--" });
+        assert_eq!(args, attach(&["--"]));
+
+        let (args, _) = open_with(&e, &f, Terminal::Osascript);
+        let line = format!("{} attach -t '=crewhall:grid'", sh_quote(&tmux));
+        assert_eq!(
+            args,
+            vec![
+                "-e".to_string(),
+                format!(
+                    "tell application \"Terminal\" to do script \"{}\"",
+                    line.replace('"', "\\\"")
+                ),
+                "-e".into(),
+                "tell application \"Terminal\" to activate".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn grid_open_in_vs_code_or_without_a_terminal_prints_the_attach_command() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[]);
+        f.touch("alive", "claude\n");
+        record(&e, Some("crewhall:eve"), None);
+        let t = f.tools(true);
+        assert!(t.terminal.is_none());
+        let mut out = Vec::new();
+        grid_to(&e.ctx, &t, true, &mut out).unwrap();
+        // Quoted, because zsh expands a word that starts with `=`.
+        assert_eq!(String::from_utf8(out).unwrap(), "tmux attach -t '=crewhall:grid'\n");
+        assert!(f.calls().iter().any(|c| c[0] == "new-window"), "the grid is made first");
     }
 
     #[test]
@@ -1636,6 +2175,7 @@ mod tests {
             exe: PathBuf::from("/nonexistent/crewhall"),
             ready: Duration::from_secs(2),
             poll: Duration::from_millis(50),
+            terminal: None,
         };
         let mut seen = String::new();
         for _ in 0..100 {
@@ -1646,6 +2186,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(seen.contains("REAL-TMUX-MARK"), "{seen}");
+        assert!(t.alive(&exact(&format!("{name}:w"))));
+        assert!(
+            !t.alive(&exact(&format!("{name}:grid"))),
+            "a missing window in a live session"
+        );
+        assert!(!t.alive(&exact(&format!("{name}-none:w"))), "a missing session");
         let err = send_with(&e.ctx, &t, "eve", "never typed").unwrap_err();
         assert!(format!("{err:#}").contains("bare shell"), "{err:#}");
     }

@@ -60,8 +60,8 @@ test('the pane\'s second line shows who decides permissions, the brief and the d
   await expect(line).toHaveText('permissions: ask·crew/briefs/r5-launch.md· dispatched by ◆ conductor');
   await expect(pane(page, 'Dana').locator('.sline2')).toContainText('crew/briefs/r4-tasks.md');
   await expect(page.locator('.sline2').filter({ hasText: 'shell' })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Conductor decides' }).click();
-  await expect(line.locator('.bp')).toHaveText('▸▸ conductor decides');
+  await page.getByRole('button', { name: 'Founder' }).click();
+  await expect(line.locator('.bp')).toHaveText('▸▸ founder');
 });
 
 test('the conductor status line carries the conductor\'s own context meter', async ({ page }) => {
@@ -110,7 +110,7 @@ test('Deny in the pane posts allow false, and a refusal shows the server\'s mess
 
 test('Allow and Deny are hidden when the conductor decides', async ({ page }) => {
   await page.goto('/');
-  await page.getByRole('button', { name: 'Conductor decides' }).click();
+  await page.getByRole('button', { name: 'Founder' }).click();
   await openWorkers(page);
   await expect(pane(page, 'Ben').getByRole('button', { name: 'Allow once' })).toHaveCount(0);
 });

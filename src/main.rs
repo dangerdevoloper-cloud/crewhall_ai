@@ -120,7 +120,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::Peek { worker, lines } => launch::peek(&ctx, &worker, lines)?,
         Cmd::Allow { worker } => launch::answer_permission(&ctx, &worker, true)?,
         Cmd::Deny { worker } => launch::answer_permission(&ctx, &worker, false)?,
-        Cmd::Grid => launch::grid(&ctx)?,
+        Cmd::Grid { open, refresh } => launch::grid(&ctx, open, refresh)?,
         Cmd::Run { worker, command } => return launch::run(&ctx, &worker, &command),
         Cmd::Tick(j) => notes::tick(&ctx, j.json)?,
         Cmd::Summary(j) => notes::summary(&ctx, j.json)?,

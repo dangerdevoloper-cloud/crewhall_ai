@@ -23,7 +23,7 @@
     <div class="sum" id="sum"></div>
     <div class="seg mode" role="group" aria-label="Who decides">
       <button data-mode="ask" aria-pressed="false">Ask me</button>
-      <button data-mode="auto" aria-pressed="false">Conductor decides</button>
+      <button data-mode="founder" aria-pressed="false">Founder</button>
     </div>
     <button class="btn" id="theme">Ivory</button>
   </header>
@@ -40,7 +40,16 @@
         <span class="spacer"></span>
         <span class="badge" id="cbadge"></span>
       </div>
-      <div class="scroll"><div class="lines" id="feed"></div></div>
+      <div class="cbody">
+        <section class="ccol" aria-label="Conductor conversation">
+          <div class="colhead"><span class="over">Conversation</span><span class="live" id="conv-live"></span></div>
+          <div class="scroll" id="conv-scroll"><div class="lines" id="conv"></div></div>
+        </section>
+        <section class="ccol" aria-label="Messages">
+          <div class="colhead"><span class="over">Messages</span></div>
+          <div class="scroll"><div class="lines" id="feed"></div></div>
+        </section>
+      </div>
       <label class="prompt">
         <span class="p" aria-hidden="true">›</span>
         <input id="cinput" autocomplete="off" placeholder="Tell the conductor what to do · it goes to the conductor's inbox" aria-label="Message the conductor">

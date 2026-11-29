@@ -64,9 +64,9 @@ test('the report carries the R14 worker fields, and a worker spawned from the pa
 
 test('the mode switch round-trips through the server', async ({ page, request }) => {
   await page.goto('/');
-  await page.getByRole('button', { name: 'Conductor decides' }).click();
+  await page.getByRole('button', { name: 'Founder' }).click();
   await expect(page.locator('#queue-title')).toHaveText('Only you');
-  expect((await (await request.get('/api/report')).json()).settings.mode).toBe('auto');
+  expect((await (await request.get('/api/report')).json()).settings.mode).toBe('founder');
   await page.getByRole('button', { name: 'Ask me' }).click();
   await expect(page.locator('#queue-title')).toHaveText('Needs you');
   expect((await (await request.get('/api/report')).json()).settings.mode).toBe('ask');
