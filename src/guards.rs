@@ -231,7 +231,7 @@ pub fn heavy(ctx: &Ctx, command: &[String]) -> Result<i32> {
         .ok()
         .filter(|w| !w.trim().is_empty())
         .unwrap_or_else(|| CONDUCTOR.to_string());
-    run_heavy(ctx, command, free_kb(&ctx.root)?, &who)
+    run_heavy(ctx, command, free_kb(&ctx.root)?, &who, &std::env::current_dir()?)
 }
 
 fn free_kb(dir: &Path) -> Result<u64> {
@@ -255,7 +255,24 @@ fn parse_df(text: &str) -> Option<u64> {
     text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()
 }
 
-fn run_heavy(ctx: &Ctx, command: &[String], free_kb: u64, who: &str) -> Result<i32> {
+/// Refuse a command line the owner-only list (D3) names, whoever asks: `heavy` and `run` must not be a way around
+/// the hook. `cwd` is where the command would run.
+pub(crate) fn refuse_owner_only(cmd: &str, cwd: &Path) -> Result<()> {
+    match crate::guard::classify_command_in(cmd, cwd) {
+        Some(k) => bail!("refused: {} is the owner's", k.describe()),
+        None => Ok(()),
+    }
+}
+
+/// One argument is a shell line and runs through `sh -c` as given; several run as they are, quoting kept.
+fn run_heavy(ctx: &Ctx, command: &[String], free_kb: u64, who: &str, cwd: &Path) -> Result<i32> {
+    let script = command.join(" ");
+    refuse_owner_only(&script, cwd)?;
+    let (program, args) = match command {
+        [line] => ("sh", vec!["-c", line.as_str()]),
+        [program, args @ ..] => (program.as_str(), args.iter().map(String::as_str).collect()),
+        [] => bail!("no command to run"),
+    };
     let s = report::load_settings(ctx)?;
     if free_kb < s.min_free_disk_gb * 1024 * 1024 {
         bail!(
@@ -266,12 +283,11 @@ fn run_heavy(ctx: &Ctx, command: &[String], free_kb: u64, who: &str) -> Result<i
             s.min_free_disk_gb
         );
     }
-    let script = command.join(" ");
     let lock = ctx.locks_dir().join("heavy.lock");
     let holder = ctx.locks_dir().join("heavy.holder");
     let job = || -> Result<i32> {
         store::write_atomic(&holder, format!("{who} since {}: {script}\n", now()).as_bytes())?;
-        let status = Command::new("sh").arg("-c").arg(&script).status();
+        let status = Command::new(program).args(&args).status();
         let _ = fs::remove_file(&holder);
         Ok(status.with_context(|| format!("running {script}"))?.code().unwrap_or(1))
     };
@@ -469,17 +485,60 @@ mod tests {
         let e = env();
         let gb = 1024 * 1024;
         let cmd = |s: &str| vec![s.to_string()];
-        let err = run_heavy(&e.ctx, &cmd("exit 0"), 4 * gb, "ava")
+        let err = run_heavy(&e.ctx, &cmd("exit 0"), 4 * gb, "ava", &e.ctx.root)
             .unwrap_err()
             .to_string();
         assert!(err.contains("min_free_disk_gb"), "{err}");
 
         let holder = e.ctx.locks_dir().join("heavy.holder");
         let check = format!("grep -q ava '{}' && exit 3", holder.display());
-        assert_eq!(run_heavy(&e.ctx, &cmd(&check), 6 * gb, "ava").unwrap(), 3);
+        assert_eq!(run_heavy(&e.ctx, &cmd(&check), 6 * gb, "ava", &e.ctx.root).unwrap(), 3);
         assert!(!holder.exists());
         assert!(e.ctx.locks_dir().join("heavy.lock").exists());
-        let parts: Vec<String> = ["test", "1", "-eq", "1"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(run_heavy(&e.ctx, &parts, 6 * gb, "ava").unwrap(), 0);
+        assert_eq!(
+            run_heavy(&e.ctx, &parts(&["test", "1", "-eq", "1"]), 6 * gb, "ava", &e.ctx.root).unwrap(),
+            0
+        );
+    }
+
+    fn parts(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn heavy_refuses_an_owner_only_command_from_any_caller_before_running_it() {
+        let e = env();
+        let gb = 1024 * 1024;
+        let victim = e.ctx.root.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let v = victim.display().to_string();
+        for who in ["ava", CONDUCTOR] {
+            for cmd in [vec![format!("rm -rf '{v}'")], parts(&["rm", "-rf", &v])] {
+                let err = run_heavy(&e.ctx, &cmd, 6 * gb, who, &e.ctx.root)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("refused: deleting files or data is the owner's"), "{err}");
+                assert!(victim.exists(), "{cmd:?} ran");
+            }
+        }
+        assert!(!e.ctx.locks_dir().join("heavy.holder").exists());
+    }
+
+    #[test]
+    fn heavy_keeps_the_quoting_of_several_arguments() {
+        let e = env();
+        let gb = 1024 * 1024;
+        // Joined into one line these would run `sh -c exit` (0) and `test a b = a b` (2).
+        assert_eq!(
+            run_heavy(&e.ctx, &parts(&["sh", "-c", "exit 7"]), 6 * gb, "ava", &e.ctx.root).unwrap(),
+            7
+        );
+        let same = parts(&["test", "a b", "=", "a b"]);
+        assert_eq!(run_heavy(&e.ctx, &same, 6 * gb, "ava", &e.ctx.root).unwrap(), 0);
+        // One argument is a shell line, run as given.
+        assert_eq!(
+            run_heavy(&e.ctx, &parts(&["test 'a b' = 'a b'"]), 6 * gb, "ava", &e.ctx.root).unwrap(),
+            0
+        );
     }
 }

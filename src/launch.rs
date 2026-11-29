@@ -229,6 +229,13 @@ pub(crate) fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
         );
     }
     let task = open_task(ctx, &w, a.task.as_deref())?;
+    // Two launches of one worker at once must not both find no session and open two windows.
+    let lock = ctx.locks_dir().join(format!("launch-{}.lock", w.id));
+    store::with_lock(&lock, || start_and_record(ctx, t, &w, &task))
+}
+
+/// Refuse a worker that has a session or a window, start one, and record it.
+fn start_and_record(ctx: &Ctx, t: &Tools, w: &Worker, task: &Task) -> Result<()> {
     if let Some(r) = find_session(ctx, &w.id)? {
         let at = r.tmux_target.or(r.session_id).unwrap_or_default();
         bail!(
@@ -249,8 +256,8 @@ pub(crate) fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
         }
     }
 
-    let settings = write_settings(ctx, t, &w)?;
-    let mcp = write_mcp_config(ctx, t, &w)?;
+    let settings = write_settings(ctx, t, w)?;
+    let mcp = write_mcp_config(ctx, t, w)?;
     let mut args = vec![
         "--mcp-config".to_string(),
         mcp.to_string_lossy().into_owned(),
@@ -261,7 +268,7 @@ pub(crate) fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
         "--settings".into(),
         settings.to_string_lossy().into_owned(),
         "--append-system-prompt".into(),
-        system_prompt(&w, &task),
+        system_prompt(w, task),
     ];
     if let Some(m) = &w.model {
         args.extend(["--model".into(), m.clone()]);
@@ -276,7 +283,7 @@ pub(crate) fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
 
     let in_tmux = match t.tmux {
         None => Err(anyhow::anyhow!("tmux is not on PATH")),
-        Some(_) => start_in_tmux(t, &session, &target, &w, &task, &args, &first),
+        Some(_) => start_in_tmux(t, &session, &target, w, task, &args, &first),
     };
     let (tmux_target, session_id) = match in_tmux {
         Ok(()) => {
@@ -284,7 +291,7 @@ pub(crate) fn launch_with(ctx: &Ctx, t: &Tools, a: &LaunchArgs) -> Result<()> {
             (Some(target), None)
         }
         Err(why) => {
-            let id = start_background(t, &w, &task, &args, &first)?;
+            let id = start_background(t, w, task, &args, &first)?;
             println!("{} · {} · background session {id} ({why:#})", w.name, task.id);
             (None, Some(id))
         }
@@ -432,6 +439,11 @@ fn cursor(line: &str) -> Option<&str> {
     line.trim_start().strip_prefix('❯').map(str::trim)
 }
 
+/// A separator line: the rules above and below the input box, and above a dialog that takes its place.
+fn is_rule(line: &str) -> bool {
+    line.trim_start().starts_with("──")
+}
+
 fn classify(screen: &str) -> Screen {
     let lines: Vec<&str> = screen.lines().collect();
     if screen.contains("Yes, I trust this folder") || screen.contains("Quick safety check") {
@@ -448,9 +460,8 @@ fn classify(screen: &str) -> Screen {
     {
         return Screen::Dialog;
     }
-    let rule = |l: &str| l.trim_start().starts_with("──");
     let input = (1..lines.len())
-        .any(|i| cursor(lines[i]).is_some() && rule(lines[i - 1]) && lines[i + 1..].iter().any(|l| rule(l)));
+        .any(|i| cursor(lines[i]).is_some() && is_rule(lines[i - 1]) && lines[i + 1..].iter().any(|l| is_rule(l)));
     if input { Screen::Ready } else { Screen::Starting }
 }
 
@@ -605,12 +616,19 @@ pub(crate) fn answer_permission_with(ctx: &Ctx, t: &Tools, who: &str, allow: boo
     let screen = t
         .screen(&ex)
         .with_context(|| format!("not answered: window {target} is gone"))?;
-    if !asks_permission(&screen) {
+    let Some(question) = permission_question(&screen) else {
         bail!("not answered: {target} shows no permission dialog");
+    };
+    // Answer only the dialog that was read: another one may have taken its place meanwhile.
+    if permission_question(&t.screen(&ex)?).as_ref() != Some(&question) {
+        bail!(
+            "not answered: the dialog changed; look again with `crewhall peek {}`",
+            w.id
+        );
     }
     let key = if allow { "1" } else { "Escape" };
     t.keys(&ex, key)?;
-    if asks_permission(&t.screen(&ex)?) {
+    if permission_question(&t.screen(&ex)?).is_some() {
         bail!(
             "{target} still shows a permission dialog after {key}: look with `crewhall peek {}`",
             w.id
@@ -619,15 +637,27 @@ pub(crate) fn answer_permission_with(ctx: &Ctx, t: &Tools, who: &str, allow: boo
     Ok(())
 }
 
-/// Claude Code's permission dialog: a dialog on screen (not the question quoted above a free input line) that asks
-/// to run, edit, create or allow something. A numbered `1. Yes` list alone is not enough: other popups (the auto-mode
-/// tip) have one too, and answering them is not answering a permission.
-fn asks_permission(screen: &str) -> bool {
+/// Claude Code's permission dialog: a dialog that asks to run, edit, create or allow something, in the dialog area
+/// only (the lines after the last separator, or the last 15 without one), so a question in the conversation above
+/// never counts. A numbered `1. Yes` list alone is not enough: other popups (the auto-mode tip) have one too, and
+/// answering them is not answering a permission. Returns what is asked: the area's lines up to the question.
+fn permission_question(screen: &str) -> Option<String> {
     static ASK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"Do you want to (proceed|make this edit|create|allow|delete|overwrite)")
             .expect("valid pattern")
     });
-    classify(screen) == Screen::Dialog && ASK.is_match(screen)
+    let lines: Vec<&str> = screen.lines().collect();
+    let from = match lines.iter().rposition(|l| is_rule(l)) {
+        Some(i) => i + 1,
+        None => lines.len().saturating_sub(15),
+    };
+    let area = &lines[from..];
+    if classify(&area.join("\n")) != Screen::Dialog {
+        return None;
+    }
+    let at = area.iter().position(|l| ASK.is_match(l))?;
+    let asked: Vec<&str> = area[..=at].iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    Some(asked.join("\n"))
 }
 
 /// `claude logs` is the raw terminal stream: drop escape sequences and carriage returns.
@@ -684,9 +714,16 @@ fn grid_with(ctx: &Ctx, t: &Tools) -> Result<()> {
 
 /// Returns the wrapped command's exit code.
 pub fn run(ctx: &Ctx, who: &str, command: &[String]) -> Result<i32> {
+    run_to(ctx, who, command, &mut std::io::stdout())
+}
+
+/// Echo the child's output to `out` while it can be written; a reader that went away (EPIPE) ends only the echo. The
+/// child is always read to its end and waited for, and the worker's final state written.
+fn run_to(ctx: &Ctx, who: &str, command: &[String], out: &mut dyn Write) -> Result<i32> {
     let w = worker(ctx, who)?;
     let task = open_task(ctx, &w, None)?;
     let (program, args) = command.split_first().context("no command to run")?;
+    crate::guards::refuse_owner_only(&command.join(" "), Path::new(&task.worktree))?;
     let log_path = ctx.run_dir().join("logs").join(format!("{}.log", w.id));
     fs::create_dir_all(log_path.parent().expect("logs dir"))?;
     let mut log = OpenOptions::new()
@@ -714,20 +751,40 @@ pub fn run(ctx: &Ctx, who: &str, command: &[String]) -> Result<i32> {
         }
     };
     let mut buf = [0u8; 8192];
-    let mut out = std::io::stdout();
+    let mut echo = true;
+    let mut failed = None;
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                failed = Some(anyhow::Error::from(e).context("reading the command's output"));
+                break;
+            }
+        };
+        if echo && out.write_all(&buf[..n]).and_then(|()| out.flush()).is_err() {
+            echo = false;
         }
-        out.write_all(&buf[..n])?;
-        out.flush()?;
-        log.write_all(&buf[..n])?;
+        if failed.is_none()
+            && let Err(e) = log.write_all(&buf[..n])
+        {
+            failed = Some(anyhow::Error::from(e).context(format!("writing {}", log_path.display())));
+        }
     }
-    let code = child.wait()?.code().unwrap_or(1);
-    let state = if code == 0 { RunState::Idle } else { RunState::Stopped };
+    // A child still writing gets EPIPE rather than blocking on a pipe nobody reads.
+    drop(reader);
+    let code = child.wait().map(|s| s.code().unwrap_or(1));
+    let state = if matches!(code, Ok(0)) {
+        RunState::Idle
+    } else {
+        RunState::Stopped
+    };
     core::write_state(ctx, &w.id, state, "run", None)?;
-    Ok(code)
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    Ok(code?)
 }
 
 #[cfg(test)]
@@ -1248,12 +1305,42 @@ mod tests {
 
     #[test]
     fn a_permission_dialog_is_told_apart_from_other_screens() {
-        assert!(asks_permission(PERMISSION));
-        assert!(asks_permission(EDIT_PERMISSION));
+        assert!(permission_question(PERMISSION).is_some());
+        assert!(permission_question(EDIT_PERMISSION).is_some());
         // The question quoted in the conversation above a free input line is not a dialog.
         let quoted = format!("● The page asks \"Do you want to proceed?\"\n{HISTORY}");
         for plain in [HISTORY, SUGGESTION, STARTING, SHELL_PROMPT, TRUST_NO, &quoted] {
-            assert!(!asks_permission(plain), "{plain}");
+            assert!(permission_question(plain).is_none(), "{plain}");
+        }
+    }
+
+    #[test]
+    fn only_the_dialog_area_counts_for_the_question() {
+        // A question in the conversation above another popup and the input box is not the dialog's.
+        let above_popup = format!("● Do you want to proceed?\n{POPUP}");
+        assert_eq!(classify(&above_popup), Screen::Dialog);
+        assert_eq!(permission_question(&above_popup), None);
+        // A real dialog below the last separator counts.
+        let below = format!("● Do you want to proceed?\n────────\n{PERMISSION}");
+        assert_eq!(
+            permission_question(&below).as_deref(),
+            Some("Bash command\nDo you want to proceed?")
+        );
+        // Without a separator only the last 15 lines count; older lines of the conversation never do.
+        let old = format!("{PERMISSION}{}", "● more output\n".repeat(15));
+        assert_eq!(permission_question(&old), None);
+    }
+
+    #[test]
+    fn a_dialog_that_changed_before_the_key_gets_no_key() {
+        for later in [EDIT_PERMISSION, HISTORY] {
+            let e = env();
+            eve(&e);
+            let f = fake(&e, &[PERMISSION, later]);
+            record(&e, Some("crewhall:eve"), None);
+            let err = answer_permission_with(&e.ctx, &f.tools(true), "eve", true).unwrap_err();
+            assert!(format!("{err:#}").contains("the dialog changed; look again"), "{err:#}");
+            assert!(f.keys().is_empty());
         }
     }
 
@@ -1262,14 +1349,18 @@ mod tests {
         for (allow, key, dialog) in [(true, "1", PERMISSION), (false, "Escape", EDIT_PERMISSION)] {
             let e = env();
             eve(&e);
-            let f = fake(&e, &[dialog, HISTORY]);
+            let f = fake(&e, &[dialog, dialog, HISTORY]);
             record(&e, Some("crewhall:eve"), None);
             answer_permission_with(&e.ctx, &f.tools(true), "Eve", allow).unwrap();
             assert_eq!(f.keys(), vec![key]);
             let sent = f.calls().into_iter().find(|c| c[0] == "send-keys").unwrap();
             assert_eq!(sent, vec!["send-keys", "-t", "=crewhall:=eve", key]);
             let caps: Vec<_> = f.calls().into_iter().filter(|c| c[0] == "capture-pane").collect();
-            assert_eq!(caps.len(), 2, "captured before and after the key");
+            assert_eq!(
+                caps.len(),
+                3,
+                "captured, checked again right before the key, and after it"
+            );
         }
     }
 
@@ -1404,6 +1495,87 @@ mod tests {
             core::read_state(&e.ctx, "eve").unwrap().unwrap().state,
             RunState::Stopped
         );
+    }
+
+    #[test]
+    fn run_refuses_an_owner_only_command_before_starting_it() {
+        let e = env();
+        let task = eve(&e);
+        let keep = Path::new(&task.worktree).join("src");
+        fs::create_dir_all(&keep).unwrap();
+        for cmd in [vec!["rm", "-rf", "src"], vec!["sh", "-c", "rm -rf src"]] {
+            let cmd: Vec<String> = cmd.into_iter().map(String::from).collect();
+            let err = run(&e.ctx, "eve", &cmd).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("refused: deleting files or data is the owner's"),
+                "{err:#}"
+            );
+        }
+        assert!(keep.exists());
+        assert!(core::read_state(&e.ctx, "eve").unwrap().is_none(), "no state written");
+    }
+
+    /// Stdout of a reader that went away (`crewhall run … | head -1`).
+    struct ClosedPipe;
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_stdout_stops_the_echo_but_not_the_run() {
+        let e = env();
+        eve(&e);
+        let cmd: Vec<String> = ["sh", "-c", "seq 1 20000; exit 5"].map(String::from).to_vec();
+        assert_eq!(run_to(&e.ctx, "eve", &cmd, &mut ClosedPipe).unwrap(), 5);
+        assert_eq!(
+            core::read_state(&e.ctx, "eve").unwrap().unwrap().state,
+            RunState::Stopped
+        );
+        let log = fs::read_to_string(e.ctx.run_dir().join("logs/eve.log")).unwrap();
+        assert!(log.ends_with("19999\n20000\n"), "the child was read to the end");
+    }
+
+    #[test]
+    fn two_parallel_launches_of_one_worker_open_one_window() {
+        let e = env();
+        eve(&e);
+        let f = fake(&e, &[SUGGESTION]);
+        let t = f.tools(true);
+        let go = std::sync::Barrier::new(2);
+        // Two spellings of one worker take the same lock.
+        let results: Vec<Result<()>> = std::thread::scope(|s| {
+            let runs: Vec<_> = ["Eve", "eve"]
+                .map(|who| {
+                    let (e, t, go) = (&e, &t, &go);
+                    s.spawn(move || {
+                        go.wait();
+                        launch_with(&e.ctx, t, &args(who))
+                    })
+                })
+                .into_iter()
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let errs: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .map(|e| format!("{e:#}"))
+            .collect();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("already has a session"), "{errs:?}");
+        assert_eq!(sessions(&e.ctx).unwrap().sessions.len(), 1);
+        let opened = f
+            .calls()
+            .into_iter()
+            .filter(|c| c[0] == "new-session" || c[0] == "new-window")
+            .count();
+        assert_eq!(opened, 1);
+        assert!(e.ctx.locks_dir().join("launch-eve.lock").exists());
     }
 
     /// Uses the real tmux: one session with a unique name, killed by its exact name when the test ends.
