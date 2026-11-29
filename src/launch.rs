@@ -728,7 +728,7 @@ fn run_to(ctx: &Ctx, who: &str, command: &[String], out: &mut dyn Write) -> Resu
     let task = open_task(ctx, &w, None)?;
     let (program, args) = command.split_first().context("no command to run")?;
     // The arguments run as they are (never through a shell), so they are judged quoted.
-    crate::guards::refuse_owner_only(&crate::guards::shell_line(command), Path::new(&task.worktree))?;
+    crate::guards::refuse_owner_only(ctx, &crate::guards::shell_line(command), Path::new(&task.worktree))?;
     let log_path = ctx.run_dir().join("logs").join(format!("{}.log", w.id));
     fs::create_dir_all(log_path.parent().expect("logs dir"))?;
     let mut log = OpenOptions::new()

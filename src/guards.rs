@@ -257,11 +257,19 @@ fn parse_df(text: &str) -> Option<u64> {
 
 /// Refuse a command line the owner-only list (D3) names, whoever asks: `heavy` and `run` must not be a way around
 /// the hook. `cwd` is where the command would run.
-pub(crate) fn refuse_owner_only(cmd: &str, cwd: &Path) -> Result<()> {
-    match crate::guard::classify_command_in(cmd, cwd) {
-        Some(k) => bail!("refused: {} is the owner's", k.describe()),
-        None => Ok(()),
+/// A deploy or restart passes when the owner granted one (`crewhall grant`) and nothing else on the line is
+/// owner-only; the grant is used up here, since the hook leaves it for the binary.
+pub(crate) fn refuse_owner_only(ctx: &Ctx, cmd: &str, cwd: &Path) -> Result<()> {
+    let Some(k) = crate::guard::classify_command_in(cmd, cwd) else {
+        return Ok(());
+    };
+    if let Some(g) = k.grant_kind()
+        && crate::guard::classify_command_except(cmd, cwd, k).is_none()
+        && crate::guard::use_grant(ctx, g, chrono::Local::now())?
+    {
+        return Ok(());
     }
+    bail!("refused: {} is the owner's", k.describe())
 }
 
 /// Arguments that run as they are, as one shell line: each one quoted, so a stray quote in one cannot hide the
@@ -278,7 +286,7 @@ fn run_heavy(ctx: &Ctx, command: &[String], free_kb: u64, who: &str, cwd: &Path)
         [line] => line.clone(),
         _ => shell_line(command),
     };
-    refuse_owner_only(&judged, cwd)?;
+    refuse_owner_only(ctx, &judged, cwd)?;
     let (program, args) = match command {
         [line] => ("sh", vec!["-c", line.as_str()]),
         [program, args @ ..] => (program.as_str(), args.iter().map(String::as_str).collect()),
@@ -514,6 +522,24 @@ mod tests {
 
     fn parts(words: &[&str]) -> Vec<String> {
         words.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn heavy_runs_a_deploy_once_on_the_owners_grant() {
+        let e = env();
+        let gb = 1024 * 1024;
+        // A stand-in deploy: `npm publish` classifies as Deploy; `true` makes it harmless here.
+        let deploy = parts(&["sh", "-c", "true || npm publish"]);
+        let err = run_heavy(&e.ctx, &deploy, 6 * gb, "ava", &e.ctx.root)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("deploying or pushing to a server"), "{err}");
+        crate::guard::grant(&e.ctx, "deploy", 10, chrono::Local::now()).unwrap();
+        assert_eq!(run_heavy(&e.ctx, &deploy, 6 * gb, "ava", &e.ctx.root).unwrap(), 0);
+        let again = run_heavy(&e.ctx, &deploy, 6 * gb, "ava", &e.ctx.root)
+            .unwrap_err()
+            .to_string();
+        assert!(again.contains("refused"), "the grant is used up: {again}");
     }
 
     #[test]

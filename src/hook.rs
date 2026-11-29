@@ -311,7 +311,9 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
             }
         }
     }
+    // Through `crewhall heavy|run` the binary judges the command again and uses the grant up itself.
     if let Some((kind, g, what)) = covered
+        && !wrapped_by_crewhall(&what)
         && !use_up(ctx, worker, g, &what, at, &mut out)
     {
         return owner_block(ctx, worker, &what, kind, at, out);
@@ -414,6 +416,18 @@ fn use_up(ctx: &Ctx, worker: &str, g: GrantKind, what: &str, at: DateTime<Local>
     let body = format!("{worker} used your one-time {} grant: {what}", guard::kind_name(g));
     send(ctx, message(worker, "owner", MessageKind::Note, task, body, at), out);
     true
+}
+
+/// A `crewhall heavy …` or `crewhall run …` call, which runs its command after its own owner-only check.
+/// Only a line that is that one call and nothing else counts: any separator, pipe, background `&`, substitution or
+/// newline (quoted or not) means something else may run beside it, so the hook judges and spends the grant itself.
+fn wrapped_by_crewhall(cmd: &str) -> bool {
+    if cmd.contains([';', '&', '|', '\n', '`', '>', '<']) || cmd.contains("$(") {
+        return false;
+    }
+    let w = shell_words(cmd);
+    matches!(w.first(), Some(x) if *x == "crewhall" || x.ends_with("/crewhall"))
+        && matches!(w.get(1), Some(&"heavy" | &"run"))
 }
 
 /// A command line cut into words at blanks, separators and quotes; enough to find a crewhall call in it.
@@ -1925,5 +1939,18 @@ mod tests {
         let start = input("SessionStart", None, serde_json::Value::Null, ctx);
         let c = decide(&start, "conductor", Some(ctx)).stdout;
         assert!(c.contains("Mode: founder") && c.contains(crate::setup::FOUNDER), "{c}");
+    }
+
+    #[test]
+    fn a_wrapped_deploy_leaves_the_grant_for_the_binary() {
+        assert!(wrapped_by_crewhall("crewhall heavy -- vercel --prod"));
+        assert!(wrapped_by_crewhall("./target/debug/crewhall run Ava -- npm publish"));
+        assert!(!wrapped_by_crewhall("vercel --prod"));
+        assert!(!wrapped_by_crewhall("crewhall status && vercel --prod"));
+        assert!(!wrapped_by_crewhall("crewhall heavy -- true && vercel --prod"));
+        assert!(!wrapped_by_crewhall("crewhall heavy -- true; vercel --prod"));
+        assert!(!wrapped_by_crewhall("crewhall heavy -- true\nvercel --prod"));
+        assert!(!wrapped_by_crewhall("echo $(vercel --prod) | crewhall heavy -- cat"));
+        assert!(!wrapped_by_crewhall("cd x && crewhall heavy -- vercel --prod"));
     }
 }
