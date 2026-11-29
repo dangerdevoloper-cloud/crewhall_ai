@@ -16,7 +16,11 @@
     zoom: null, focus: null, drafts: {}, panes: {}, spawnCli: 'claude',
     files: [], note: null, dirty: false, hits: null,
     decisions: [], reader: 'owner', inbox: [],
+    conv: { after: 0, session: null, polling: false },
   };
+  // The conductor decides: "founder", or "auto" as older settings files still say.
+  const founderMode = (mode) => mode === 'founder' || mode === 'auto';
+  const founder = () => !!S.report && founderMode(S.report.settings.mode);
 
   // ---------- API ----------
   async function api(method, path, body) {
@@ -124,6 +128,60 @@
     return `<div class="ln k-${k}"><span class="g">${g}</span><span class="t">${esc(head)}${task}${esc(m.body.split('\n')[0])}${at}<span class="ft"> · ${esc(clock(m.created))}</span></span></div>`;
   }
 
+  // ---------- the conductor's conversation (D26) ----------
+  // Entries from the conductor's transcript, appended as they come; the server has masked secrets already.
+  const CONV = { owner: ['k-you', '›'], conductor: ['k-cond', '◆'], tool: ['k-sub', '⎿'] };
+  const CONV_MAX = 200;
+  function convLine(e) {
+    const [k, g] = CONV[e.who] || CONV.conductor;
+    const at = clock(e.at);
+    return `<div class="ln ${k}"><span class="g" aria-hidden="true">${g}</span><span class="t">${esc(e.text)}${at ? `<span class="ft"> · ${esc(at)}</span>` : ''}</span></div>`;
+  }
+  function convHint(text) {
+    $('conv').innerHTML = `<p class="hint">${esc(text)}</p>`;
+  }
+  // The scroll box is column-reverse, so scrollTop 0 is the bottom: there it follows new lines by itself. Scrolled
+  // up, the owner's place must not move when lines are added below.
+  function appendConv(entries) {
+    const box = $('conv');
+    const sc = $('conv-scroll');
+    if (!entries.length) {
+      if (!box.querySelector('.ln')) convHint('No conversation yet.');
+      return;
+    }
+    box.querySelectorAll('.hint').forEach((n) => n.remove());
+    const top = sc.scrollTop;
+    const before = sc.scrollHeight;
+    box.insertAdjacentHTML('beforeend', entries.map(convLine).join(''));
+    // Chromium and Firefox anchor the view themselves; Safari does not, and leaves scrollTop as it was.
+    if (top < -1 && sc.scrollTop === top) sc.scrollTop = top - (sc.scrollHeight - before);
+    while (box.children.length > CONV_MAX) box.firstElementChild.remove();
+  }
+  async function pollConversation() {
+    if (S.tab !== 'conductor' || document.hidden || S.conv.polling) return;
+    S.conv.polling = true;
+    try {
+      const r = await get(`/api/conductor?after=${S.conv.after}`);
+      if (r.note) {
+        Object.assign(S.conv, { after: 0, session: null });
+        convHint(r.note.charAt(0).toUpperCase() + r.note.slice(1) + '.');
+        $('conv-live').textContent = '';
+        return;
+      }
+      if (r.reset || r.session !== S.conv.session) {
+        $('conv').innerHTML = '';
+        S.conv.session = r.session;
+      }
+      S.conv.after = r.next;
+      appendConv(r.entries);
+      $('conv-live').textContent = '● live';
+    } catch {
+      $('conv-live').textContent = 'not reachable';
+    } finally {
+      S.conv.polling = false;
+    }
+  }
+
   // ---------- top bar ----------
   function renderTop() {
     const r = S.report;
@@ -138,7 +196,7 @@
     $('tab-workers').textContent = workers().length;
     $('tab-inbox').hidden = !(r && r.owner_unread);
     $('tab-inbox').textContent = r ? `● ${r.owner_unread}` : '';
-    const mode = r ? r.settings.mode : null;
+    const mode = !r ? null : founder() ? 'founder' : r.settings.mode;
     document.querySelectorAll('[data-mode]').forEach((b) => {
       b.classList.toggle('on', b.dataset.mode === mode);
       b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
@@ -166,7 +224,7 @@
 
   function renderQueue() {
     const r = S.report;
-    const auto = r.settings.mode === 'auto';
+    const auto = founder();
     const items = r.waiting;
     $('queue-title').textContent = auto ? 'Only you' : 'Needs you';
     $('queue-cnt').textContent = items.length || '';
@@ -178,7 +236,7 @@
   }
 
   function reviewing() {
-    if (!S.review || S.report.settings.mode === 'auto') return null;
+    if (!S.review || founder()) return null;
     if (!S.report.waiting.some((w) => w.kind === 'handover' && w.message === S.review)) return null;
     return S.feed.find((m) => m.id === S.review) || null;
   }
@@ -277,7 +335,7 @@
     setHTML($('cbadge'), `<span class="dot ${r.conductor_unread ? 's-working' : 's-idle'}"></span>${r.conductor_unread} unread`);
     const mix = {};
     workers().forEach((w) => { mix[w.cli] = (mix[w.cli] || 0) + 1; });
-    setHTML($('csline'), `<span class="c-gold">◆ conductor</span><span class="sep">│</span><span class="ink">${r.settings.mode === 'auto' ? 'Conductor decides' : 'Ask me'}</span><span class="sep">│</span>${meter({ context_pct: r.conductor_context_pct }, 48, ' ctx')}<span class="sep">│</span><span>${workers().length} workers${Object.keys(mix).length ? ' · ' + Object.entries(mix).map(([k, n]) => `${n} ${esc(k)}`).join(' · ') : ''}</span><span class="sep">│</span><span>${r.owner_unread} unread for you</span><span class="spacer"></span><span>${clock(new Date().toISOString())}</span>`);
+    setHTML($('csline'), `<span class="c-gold">◆ conductor</span><span class="sep">│</span><span class="ink">${founder() ? 'Founder' : 'Ask me'}</span><span class="sep">│</span>${meter({ context_pct: r.conductor_context_pct }, 48, ' ctx')}<span class="sep">│</span><span>${workers().length} workers${Object.keys(mix).length ? ' · ' + Object.entries(mix).map(([k, n]) => `${n} ${esc(k)}`).join(' · ') : ''}</span><span class="sep">│</span><span>${r.owner_unread} unread for you</span><span class="spacer"></span><span>${clock(new Date().toISOString())}</span>`);
     renderQueue();
     renderReview();
     renderWorkerCards();
@@ -338,7 +396,7 @@
     const list = visiblePanes();
     const wide = !S.zoom && list.length % 3 === 1 ? list.length - 1 : -1;
     const waiting = S.report.waiting;
-    const auto = S.report.settings.mode === 'auto';
+    const auto = founder();
     el.classList.toggle('zoomed', !!S.zoom);
     const changed = setHTML(el, list.map((w, n) => {
       const i = workerIndex(w.id);
@@ -525,6 +583,7 @@
     document.title = `${TITLES[tab]} · Crewhall`;
     render();
     if (tab === 'workers') pollPanes();
+    if (tab === 'conductor') pollConversation();
     if (tab === 'notes' && !S.files.length) act(loadFiles);
     if (tab === 'decisions') act(loadDecisions);
     if (tab === 'inbox') act(loadInbox);
@@ -606,7 +665,7 @@
     if (!b || b.disabled) return;
     if (b.dataset.tab) show(b.dataset.tab);
     else if (b.dataset.mode) {
-      if (S.report && S.report.settings.mode === b.dataset.mode) return;
+      if (b.getAttribute('aria-pressed') === 'true') return;
       act(async () => { await post('/api/mode', { mode: b.dataset.mode }); S.report.settings.mode = b.dataset.mode; render(); await refresh(); });
     } else if (ACTIONS[b.dataset.act]) ACTIONS[b.dataset.act](b);
   });
@@ -682,7 +741,10 @@
 
   // ---------- start ----------
   refresh().then(noteFromHash);
+  pollConversation();
   setInterval(refresh, 3000);
   setInterval(pollPanes, 2000);
+  setInterval(pollConversation, 2000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollConversation(); });
   setInterval(tickElapsed, 1000);
 })();

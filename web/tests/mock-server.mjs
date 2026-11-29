@@ -1,6 +1,7 @@
 // A stand-in for `crewhall notepad` (R8): serves the three page files and canned API JSON shaped exactly as
 // src/web.rs, src/report.rs and src/model.rs serialise it (bodies, `{ ok: true }`, 400/404/409 with `{ error }`). Every POST and PUT is recorded for the tests.
-// Test-only routes: GET /__posts (the record), POST /__reset { gate: "red"|"green", frozen: bool }.
+// Test-only routes: GET /__posts (the record), POST /__reset { gate: "red"|"green", frozen: bool, mode, conductor: false },
+// POST /__conductor { entries, session } (new transcript entries; a new session starts the list again).
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -75,8 +76,17 @@ function fresh(opts = {}) {
     msg('20261129T050800-01', 'ava', 'owner', 'owner_only', 'R5', 'Asked to run rm -rf target/: deleting files or data\nBlocked by the hook.'),
     msg('20261129T050900-01', 'conductor', 'owner', 'alert', null, 'Kate reached the usage limit for today.'),
   ];
+  // The conductor's transcript as GET /api/conductor serves it, secrets already masked by the server.
+  const conversation = [
+    { at: '2026-11-29T05:00:00Z', who: 'owner', text: '/crewhall:start settings page banao, dark mode soho' },
+    { at: '2026-11-29T05:00:20Z', who: 'conductor', text: 'Conductor on. crew/ is ready; the gate runs build, test and lint.' },
+    { at: '2026-11-29T05:01:00Z', who: 'tool', text: 'tool: Bash crewhall launch ava' },
+    { at: '2026-11-29T05:01:30Z', who: 'conductor', text: 'The bot is set up with TELEGRAM_TOKEN=•••' },
+    { at: '2026-11-29T05:02:00Z', who: 'owner', text: 'ok, R3 accept koro <b>now</b>' },
+  ];
   return {
-    mode: 'ask', tasks, crew, messages, texts: { ...TEXTS }, posts: [],
+    mode: opts.mode || 'ask', tasks, crew, messages, texts: { ...TEXTS }, posts: [],
+    conductor: opts.conductor === false ? null : { session: 's1', entries: conversation },
     gate: gateResult(opts.gate === 'green', tasks.filter((t) => t.state === 'accepted')),
     frozen: opts.frozen ? { since: '2026-11-29T05:07:30Z', reason: 'cargo test failed on main', sha: BASE } : null,
     decisions: [
@@ -173,6 +183,12 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/__posts') return send(res, 200, S.posts);
   if (p === '/__reset') { S = fresh((await body(req)) || {}); return send(res, 200, { ok: true }); }
+  if (p === '/__conductor') {
+    const b = (await body(req)) || {};
+    if (!S.conductor || (b.session && b.session !== S.conductor.session)) S.conductor = { session: b.session || 's1', entries: [] };
+    S.conductor.entries.push(...(b.entries || []));
+    return send(res, 200, { ok: true });
+  }
 
   const b = req.method === 'GET' ? null : await body(req);
   if (req.method !== 'GET') {
@@ -236,9 +252,18 @@ const server = http.createServer(async (req, res) => {
       S.tasks.forEach((t) => { if (S.gate.tips.some((x) => x.task === t.id)) t.state = 'merged'; });
       return send(res, 200, { ok: true });
     case 'POST /api/mode':
-      if (b.mode !== 'ask' && b.mode !== 'auto') return send(res, 400, { error: 'mode must be ask or auto' });
+      if (!['ask', 'founder', 'auto'].includes(b.mode)) return send(res, 400, { error: 'mode must be ask or founder' });
       S.mode = b.mode;
       return send(res, 200, { mode: S.mode });
+    case 'GET /api/conductor': {
+      // An entry's index stands in for the transcript's byte offset.
+      if (!S.conductor) return send(res, 200, { entries: [], note: 'the conductor has not started yet' });
+      const after = Number(q('after') || 0);
+      if (!Number.isInteger(after) || after < 0) return send(res, 400, { error: `after must be a byte offset, not ${JSON.stringify(q('after'))}` });
+      const { entries, session } = S.conductor;
+      const reset = after > entries.length;
+      return send(res, 200, { entries: entries.slice(reset ? 0 : after), next: entries.length, reset, session });
+    }
     case 'GET /api/pane':
       return PANES[q('worker')] ? send(res, 200, { text: PANES[q('worker')] }) : send(res, 409, { error: `${q('worker')} has no live session` });
     case 'POST /api/say': return PANES[b.worker] ? send(res, 200, { ok: true }) : send(res, 409, { error: `${b.worker} has no live session` });

@@ -75,7 +75,7 @@ test('Send back asks for a reason and posts it', async ({ page, request }) => {
 
 test('the mode switch posts and the queue becomes "Only you"', async ({ page, request }) => {
   await page.goto('/');
-  const auto = page.getByRole('button', { name: 'Conductor decides' });
+  const auto = page.getByRole('button', { name: 'Founder' });
   await expect(auto).toHaveAttribute('aria-pressed', 'false');
   await auto.click();
   await expect(auto).toHaveAttribute('aria-pressed', 'true');
@@ -83,7 +83,7 @@ test('the mode switch posts and the queue becomes "Only you"', async ({ page, re
   await expect(queue(page)).toContainText('The conductor handles permissions');
   await expect(queue(page).locator('.qitem').filter({ hasText: 'rm -rf target/' })).toHaveCount(1);
   await expect(queue(page).getByRole('button', { name: 'Review hand-over' })).toHaveCount(0);
-  expect((await calls(request, '/api/mode')).map((c) => c.body)).toEqual([{ mode: 'auto' }]);
+  expect((await calls(request, '/api/mode')).map((c) => c.body)).toEqual([{ mode: 'founder' }]);
 });
 
 test('Merge is disabled when the last gate is red', async ({ page }) => {

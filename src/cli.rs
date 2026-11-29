@@ -75,7 +75,14 @@ pub enum Cmd {
         lines: usize,
     },
     /// Show every worker window side by side in one tmux window.
-    Grid,
+    Grid {
+        /// Then open a new terminal window attached to it (or print the command to attach).
+        #[arg(long)]
+        open: bool,
+        /// Repaint the grid's pane titles and print the crew's status line (tmux runs this).
+        #[arg(long, hide = true)]
+        refresh: bool,
+    },
     /// Run another CLI (codex, gemini, aider) as a worker and report its state (D11).
     Run {
         worker: String,

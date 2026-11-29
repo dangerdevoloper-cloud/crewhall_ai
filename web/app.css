@@ -61,7 +61,7 @@ html,body{margin:0;background:var(--canvas)}
 .ln .g{flex:none;width:12px;color:var(--muted)}
 .ln .t{min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
 .ln.k-run .g{color:var(--working)}.ln.k-ok .g{color:var(--done)}.ln.k-err .g{color:var(--error)}.ln.k-warn .g{color:var(--waiting)}
-.ln.k-you .g,.ln.k-hand .g,.ln.k-tool .g{color:var(--gold)}
+.ln.k-you .g,.ln.k-hand .g,.ln.k-tool .g,.ln.k-cond .g{color:var(--gold)}
 .ln.k-you .t{color:var(--muted)}
 .ln.k-tool .t{color:var(--ink);font-weight:500}
 .ln.k-sub{padding-left:20px;color:var(--muted);font-size:.92em}
@@ -88,6 +88,13 @@ html,body{margin:0;background:var(--canvas)}
 .chead .nm{font:400 24px/28px var(--serif);color:var(--ink)}
 .chead .meta{font:400 12px/16px var(--monof);color:var(--faint)}
 .cterm .scroll{height:640px;padding:16px 18px;font:400 13.5px/21px var(--monof)}
+/* the conductor's conversation beside the messages */
+.cbody{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
+.ccol{min-width:0;display:flex;flex-direction:column}
+.ccol+.ccol{border-left:1px solid var(--hair)}
+.colhead{display:flex;align-items:center;gap:8px;padding:10px 18px 0}
+.colhead .live{font:500 11px/1 var(--monof);color:var(--faint)}
+@media (max-width:900px){.cbody{grid-template-columns:minmax(0,1fr)}.ccol+.ccol{border-left:0;border-top:1px solid var(--hair)}}
 .cterm .prompt{height:52px}
 .cterm .prompt input{font-size:14px}
 .cterm .sline{height:28px}
