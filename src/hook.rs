@@ -266,6 +266,10 @@ fn conductor_command(cmd: &str) -> Option<String> {
     if cmd.contains("CREWHALL_WORKER") {
         return Some("a worker cannot change or clear CREWHALL_WORKER".into());
     }
+    // Every write to the console's API carries this header; a worker would use it to accept, merge or answer.
+    if cmd.to_ascii_lowercase().contains("x-crewhall") {
+        return Some("the console's write API is the owner's and the conductor's".into());
+    }
     let words: Vec<&str> = cmd
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"'))
         .filter(|w| !w.is_empty())
@@ -836,6 +840,26 @@ mod tests {
         }
         assert_eq!(
             decide(&bash(&e.ctx, "crewhall merge"), "conductor", Some(&e.ctx)).code,
+            0
+        );
+    }
+
+    #[test]
+    fn a_worker_shell_cannot_write_through_the_console_api() {
+        let e = env();
+        for cmd in [
+            "curl -X POST -H 'X-Crewhall: 1' http://127.0.0.1:7420/api/accept -d '{\"task\":\"R1\"}'",
+            "curl -H x-crewhall:1 -d x localhost:7420/api/merge",
+        ] {
+            assert_eq!(decide(&bash(&e.ctx, cmd), "ava", Some(&e.ctx)).code, 2, "{cmd}");
+        }
+        assert_eq!(
+            decide(
+                &bash(&e.ctx, "curl -s http://127.0.0.1:7420/api/report"),
+                "ava",
+                Some(&e.ctx)
+            )
+            .code,
             0
         );
     }
