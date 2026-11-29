@@ -1083,7 +1083,7 @@ pub(crate) mod testing {
             &format!(
                 r#"#!/bin/sh
 d='{d}'
-n=$(ls "$d/calls" | wc -l)
+n=$(ls "$d/calls" | wc -l | tr -d " ")
 printf '%s\0' "$@" > "$d/calls/$(printf %04d "$n")"
 case "$1" in
   has-session) [ -e "$d/session" ] || exit 1 ;;
