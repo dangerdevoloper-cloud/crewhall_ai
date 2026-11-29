@@ -9,7 +9,7 @@ use crate::core::id_from_name;
 use crate::ctx::Ctx;
 use crate::store;
 
-/// The brief template (SUPERVISOR-PLAYBOOK section 4); `init` copies it to `crew/brief-template.md`.
+/// The brief template; `init` copies it to `crew/brief-template.md`.
 pub const TEMPLATE: &str = include_str!("../templates/brief-template.md");
 
 /// Every brief needs these sections, matched by heading prefix (`## What to build (settled; …)`).

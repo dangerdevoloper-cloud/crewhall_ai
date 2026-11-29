@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "Turn one Claude Code session into the conductor of a crew of worker sessions, with the working rules built in."
 rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/dangerdevoloper-cloud/crewhall_ai"
+readme = "README.md"
+keywords = ["claude-code", "agents", "worktree", "workflow", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "crewhall"

@@ -27,10 +27,10 @@ You need git, tmux, Claude Code and a Rust toolchain. Crewhall runs on Linux, ma
 
 ```sh
 # 1. The binary (one static file; every mechanical job runs here and spends no model tokens)
-cargo install --path .            # from a checkout of this repository
+cargo install --git https://github.com/dangerdevoloper-cloud/crewhall_ai
 
 # 2. The plugin, inside Claude Code
-/plugin marketplace add /path/to/this/repository
+/plugin marketplace add dangerdevoloper-cloud/crewhall_ai
 /plugin install crewhall@crewhall
 /reload-plugins
 
@@ -137,5 +137,9 @@ it is; the schedule is `specialist_every_days` in `crew/settings.toml`.
 
 ## Status
 
-This is version 0.1, the first release. See `DECISIONS.md` for why each part is the way it is and
-`docs/phase0-findings.md` for what Claude Code was proven to allow.
+This is version 0.1, the first release. Changes are listed in `CHANGELOG.md`. Report a bug through the issue
+template on GitHub.
+
+## Licence
+
+Apache License 2.0; see `LICENSE`. The name Crewhall is not covered by the licence.

@@ -2,6 +2,17 @@
   "name": "crewhall",
   "version": "0.1.0",
   "description": "Turn this Claude Code session into the conductor of a crew of worker sessions: briefs, a decision register, hand-overs with proof, a gate before merge, and an owner-only list no agent can cross.",
-  "author": { "name": "Crewhall contributors" },
-  "keywords": ["supervisor", "multi-agent", "worktrees", "gate", "workflow"]
+  "author": {
+    "name": "Crewhall contributors"
+  },
+  "keywords": [
+    "supervisor",
+    "multi-agent",
+    "worktrees",
+    "gate",
+    "workflow"
+  ],
+  "homepage": "https://github.com/dangerdevoloper-cloud/crewhall_ai",
+  "repository": "https://github.com/dangerdevoloper-cloud/crewhall_ai",
+  "license": "Apache-2.0"
 }
