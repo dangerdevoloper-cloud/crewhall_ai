@@ -1270,7 +1270,7 @@ mod tests {
         let ctx = &e.ctx;
         eve(&e);
         eve_in_tmux(ctx);
-        let f = fake(&e, &[DIALOG, READY]);
+        let f = fake(&e, &[DIALOG, DIALOG, READY]);
         let t = &f.tools(true);
         refused(
             &call_with(ctx, t, "POST", "/api/permission", json!({ "worker": "eve" })),
