@@ -359,8 +359,25 @@ fn classify_words(words: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnl
             Some(Credentials)
         }
         "ssh-keygen" | "ssh-add" | "passwd" | "chpasswd" => Some(Credentials),
+        "crewhall" => classify_crewhall(args, cwd, depth),
         _ => None,
     }
+}
+
+/// `crewhall heavy [--] <cmd>` and `crewhall run <worker> [--] <cmd>` run `<cmd>`, so it is judged like a wrapper's,
+/// as the joined text the binary itself checks.
+fn classify_crewhall(args: &[String], cwd: &Path, depth: usize) -> Option<OwnerOnly> {
+    let j = sub_index(args, &[]);
+    let skip = match word_at(args, j) {
+        "heavy" => j + 1,
+        "run" => j + 2,
+        _ => return None,
+    };
+    let mut cmd = args.get(skip..).unwrap_or(&[]);
+    if cmd.first().is_some_and(|a| a == "--") {
+        cmd = &cmd[1..];
+    }
+    classify_at(&cmd.join(" "), cwd, depth + 1)
 }
 
 /// An assignment that gets past the main-branch pre-push lock: `CREWHALL_MERGE` (which tells the lock a push comes
@@ -518,7 +535,9 @@ fn classify_git(args: &[String], cwd: &Path) -> Option<OwnerOnly> {
         // -M and -C move or copy a branch over an existing one; -f on a tag moves it.
         "branch" if has(&["--force"]) || rest.iter().any(|a| short_has(a, &['f', 'M', 'C'])) => Some(BranchOrHistory),
         "tag" if has(&["--force"]) || rest.iter().any(|a| short_has(a, &['f'])) => Some(BranchOrHistory),
-        "push" if rest.iter().any(force_or_delete) || has(&["--no-verify"]) => Some(BranchOrHistory),
+        "push" if rest.iter().any(force_or_delete) || has(&["--no-verify"]) || pushes_main(rest) => {
+            Some(BranchOrHistory)
+        }
         "config" if rest.iter().any(hooks_path) => Some(BranchOrHistory),
         "reset" if has(&["--hard", "--merge"]) => Some(BranchOrHistory),
         "revert" | "rebase" | "filter-branch" | "filter-repo" | "update-ref" => Some(BranchOrHistory),
@@ -527,6 +546,19 @@ fn classify_git(args: &[String], cwd: &Path) -> Option<OwnerOnly> {
         s if s.starts_with("credential") => Some(Credentials),
         _ => None,
     }
+}
+
+/// A push whose destination is the main branch (`main`, `HEAD:main`, `x:refs/heads/master`, …) or every branch.
+/// Every operand counts, the remote too, so an unusual remote name fails closed.
+fn pushes_main(rest: &[String]) -> bool {
+    let with_value = ["--repo", "-o", "--push-option", "--receive-pack", "--exec"];
+    rest.iter()
+        .any(|a| matches!(a.as_str(), "--all" | "--branches" | "--mirror"))
+        || operands(rest, &with_value).iter().any(|op| {
+            let dest = op.rsplit(':').next().unwrap_or(op).trim_start_matches('+');
+            let dest = dest.strip_prefix("refs/").unwrap_or(dest);
+            matches!(dest.strip_prefix("heads/").unwrap_or(dest), "main" | "master")
+        })
 }
 
 /// `git checkout` operands that are paths, not a branch: one that exists in `dir`, a pattern no branch name can be
@@ -1727,6 +1759,69 @@ mod tests {
             "mongosh --eval 'db.users.find()'",
             "python manage.py migrate",
             "django-admin startproject x",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn r16_6_crewhall_heavy_and_run_are_judged_by_the_command_they_run() {
+        check(
+            Delete,
+            &[
+                "crewhall heavy -- rm -rf src",
+                "crewhall heavy rm -rf src",
+                "crewhall heavy -- 'rm -rf src'",
+                "crewhall heavy -- sh -c 'rm -rf src'",
+                "./target/debug/crewhall heavy -- git clean -fd",
+                "crewhall run ava -- rm -rf src",
+                "crewhall run ava rm -rf src",
+                "/usr/local/bin/crewhall run Ava -- 'cargo test && rm -rf target'",
+            ],
+        );
+        check(BranchOrHistory, &["crewhall heavy -- git push --force origin feat/x"]);
+        for c in [
+            "crewhall heavy -- cargo test",
+            "crewhall heavy cargo build --release",
+            "crewhall run ava -- npm test",
+            "crewhall status",
+            "crewhall inbox list --for ava",
+        ] {
+            assert_eq!(classify_command(c), None, "{c:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn r16_7_a_push_to_the_main_branch_is_owner_only() {
+        check(
+            BranchOrHistory,
+            &[
+                "git push origin main",
+                "git push origin master",
+                "git push -u origin main",
+                "git push origin HEAD:main",
+                "git push origin x:main",
+                "git push origin feat/x:master",
+                "git push origin refs/heads/main",
+                "git push origin HEAD:refs/heads/main",
+                "git push origin HEAD:heads/main",
+                "git push origin heads/master",
+                "git push origin +feat/x:main",
+                "git push --all origin",
+                "git push --branches origin",
+                "git push --mirror origin",
+                "git -C ../repo push origin main",
+                "cd x && git push origin 'HEAD:main'",
+            ],
+        );
+        for c in [
+            "git push origin feat/x",
+            "git push origin feat/main",
+            "git push origin domain",
+            "git push origin main:feat/x",
+            "git push origin HEAD:feat/x",
+            "git push -u origin HEAD",
+            "git push --tags origin",
         ] {
             assert_eq!(classify_command(c), None, "{c:?} should be allowed");
         }

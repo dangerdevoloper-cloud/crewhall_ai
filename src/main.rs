@@ -66,6 +66,7 @@ fn conductor_only(cmd: &Cmd) -> Option<&'static str> {
         Cmd::Specialists(cli::SpecialistsCmd::Done { .. }) => "specialists done",
         Cmd::Telegram(_) => "telegram",
         Cmd::Notepad(_) => "notepad",
+        Cmd::Init(_) => "init",
         _ => return None,
     })
 }
@@ -83,7 +84,8 @@ fn refuse_for_workers(cmd: &Cmd, worker: Option<&str>) -> anyhow::Result<()> {
 }
 
 fn dispatch(cmd: Cmd) -> anyhow::Result<i32> {
-    refuse_for_workers(&cmd, std::env::var("CREWHALL_WORKER").ok().as_deref())?;
+    let worker = std::env::var("CREWHALL_WORKER").ok();
+    refuse_for_workers(&cmd, worker.as_deref())?;
     // Commands that must work before or without crew/.
     match &cmd {
         Cmd::Hook(a) => return hook::run(a),
@@ -98,7 +100,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::Crew(c) => crew::run(&ctx, &c)?,
         Cmd::Brief(b) => brief::run(&ctx, &b)?,
         Cmd::Assign(a) => tasks::assign(&ctx, &a)?,
-        Cmd::Inbox(i) => inbox::run(&ctx, &i)?,
+        Cmd::Inbox(i) => inbox::run(&ctx, &i, worker.as_deref())?,
         Cmd::Handover(h) => tasks::handover(&ctx, &h)?,
         Cmd::Accept(t) => tasks::accept(&ctx, &t)?,
         Cmd::SendBack(s) => tasks::send_back(&ctx, &s)?,
@@ -162,6 +164,8 @@ mod tests {
             &["say", "ben", "hi"],
             &["crew", "add", "Zed"],
             &["confirm", "D1"],
+            &["init"],
+            &["init", "--force"],
         ] {
             assert!(refuse_for_workers(&parse(a), Some("ava")).is_err(), "{a:?}");
             assert!(refuse_for_workers(&parse(a), None).is_ok(), "{a:?}");

@@ -261,6 +261,7 @@ fn conductor_command(cmd: &str) -> Option<String> {
         "confirm",
         "telegram",
         "notepad",
+        "init",
     ];
     if cmd.contains("CREWHALL_WORKER") {
         return Some("a worker cannot change or clear CREWHALL_WORKER".into());
@@ -835,6 +836,22 @@ mod tests {
         }
         assert_eq!(
             decide(&bash(&e.ctx, "crewhall merge"), "conductor", Some(&e.ctx)).code,
+            0
+        );
+    }
+
+    #[test]
+    fn r16_9_a_worker_shell_cannot_run_init() {
+        let e = env();
+        for cmd in [
+            "crewhall init",
+            "crewhall init --force",
+            "cd .. && ./crewhall init --force",
+        ] {
+            assert_eq!(decide(&bash(&e.ctx, cmd), "ava", Some(&e.ctx)).code, 2, "{cmd}");
+        }
+        assert_eq!(
+            decide(&bash(&e.ctx, "crewhall init --force"), "conductor", Some(&e.ctx)).code,
             0
         );
     }

@@ -76,12 +76,16 @@ pub fn assign(ctx: &Ctx, a: &AssignArgs) -> Result<()> {
         });
         Ok(())
     })?;
+    // The worktree may look for hooks in its own folder (a relative `core.hooksPath`), so the push lock goes there too.
+    let hook = crate::setup::install_pre_push_in(&worktree)
+        .with_context(|| format!("installing the main-branch push lock in {wt}"))?;
     let body = format!(
         "{}: {title}\nBrief: {brief_rel}\nBranch: {branch}\nWorktree: {wt}\nTests first. Hand over with `crewhall handover`.",
         a.task
     );
     post(ctx, message(&worker.id, MessageKind::Assign, &a.task, body))?;
     println!("{} · running · {}", a.task, worker.name);
+    println!("hook: {hook}");
     Ok(())
 }
 
@@ -359,6 +363,23 @@ mod tests {
         assert!(nobody.to_string().contains("Zed"), "{nobody}");
         assert_eq!(load_tasks(&e.ctx).unwrap().tasks.len(), 1);
         assert_eq!(messages_for(&e.ctx, "dana", false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn r16_7_assign_installs_the_push_lock_where_the_worktree_looks_for_hooks() {
+        let e = env();
+        git::run(&e.ctx.root, &["config", "core.hooksPath", ".githooks"]).unwrap();
+        add_worker(&e.ctx, "Dana");
+        let brief = write_brief(&e.ctx);
+        assign(&e.ctx, &assign_args("R9", "Dana", brief)).unwrap();
+        let wt = PathBuf::from(&load_tasks(&e.ctx).unwrap().tasks[0].worktree);
+        let hook = wt.join(".githooks/pre-push");
+        assert!(hook.is_file(), "no hook at {}", hook.display());
+        assert!(
+            std::fs::read_to_string(&hook)
+                .unwrap()
+                .contains("crewhall pre-push hook")
+        );
     }
 
     #[test]
