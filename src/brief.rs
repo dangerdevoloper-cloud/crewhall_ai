@@ -159,17 +159,9 @@ mod tests {
     }
 
     #[test]
-    fn this_projects_briefs_are_ready() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("crew/briefs");
-        for n in [
-            "r1-guard-claims-hook",
-            "r2-gate-merge",
-            "r3-init-crew-brief",
-            "r4-tasks-inbox-status",
-        ] {
-            let text = fs::read_to_string(dir.join(format!("{n}.md"))).unwrap();
-            assert_eq!(lint_text(&text), Vec::<String>::new(), "{n}");
-        }
+    fn a_finished_brief_is_ready() {
+        let text = include_str!("../tests/fixtures/ready-brief.md");
+        assert_eq!(lint_text(text), Vec::<String>::new());
     }
 
     #[test]

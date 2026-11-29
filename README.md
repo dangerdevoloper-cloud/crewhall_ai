@@ -33,6 +33,7 @@ You need git, tmux and Claude Code. Crewhall runs on Linux, macOS and WSL.
 
 # 2. The binary, once (one static file; every mechanical job runs here and spends no model tokens)
 /crewhall:setup
+/reload-plugins
 
 # 3. In the repository you want to work on, in the session you are already using
 /crewhall build the settings page the way we just discussed
@@ -40,7 +41,8 @@ You need git, tmux and Claude Code. Crewhall runs on Linux, macOS and WSL.
 
 `/crewhall:setup` says what it will fetch and asks first. On yes it downloads the binary built for your machine from
 the project's GitHub release, checks its sha256 against the release's `SHA256SUMS`, and saves it under
-`~/.local/share/crewhall/bin/`. Nothing is downloaded without your yes. If you have a Rust toolchain you can build it
+`~/.local/share/crewhall/bin/`, with a link in `~/.local/bin` for your own terminal. Nothing is downloaded without
+your yes. If you have a Rust toolchain you can build it
 instead with `cargo install --git https://github.com/dangerdevoloper-cloud/crewhall_ai`; the plugin finds a
 `crewhall` on your PATH.
 

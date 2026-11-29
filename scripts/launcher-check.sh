@@ -16,7 +16,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Only the tools the two scripts need, so no crewhall from the real PATH can be found by accident.
 mkdir -p "$tmp/tools"
-for t in sh sed dirname uname curl tar gzip mktemp sha256sum awk mv chmod mkdir rm cat; do
+for t in sh sed dirname uname curl tar gzip mktemp sha256sum awk mv chmod mkdir rm cat ln readlink; do
   ln -s "$(command -v "$t")" "$tmp/tools/$t"
 done
 export HOME="$tmp/home"
@@ -86,7 +86,10 @@ echo "ok: badsum (exit 1, nothing installed: $(cat "$tmp/badsum.err"))"
 
 step "install from a file:// release, then the launcher runs it"
 run install "PATH=$base_path" "CREWHALL_RELEASE_BASE=$good_base" -- crewhall-install
-expect install 0 "installed crewhall $version at $HOME/$installed_rel" ""
+expect install 0 "installed crewhall $version at $HOME/$installed_rel
+linked $HOME/.local/bin/crewhall for your terminal
+note: $HOME/.local/bin is not on your PATH; add it to use crewhall in your own terminal" ""
+[ "$(readlink "$HOME/.local/bin/crewhall")" = "$HOME/$installed_rel" ] || fail "no terminal link to the binary"
 [ "$(stat -c %a "$HOME/$installed_rel" 2>/dev/null || stat -f %Lp "$HOME/$installed_rel")" = 755 ] \
   || fail "installed binary is not mode 755"
 run after "PATH=$base_path" -- crewhall --version
@@ -94,7 +97,18 @@ expect after 0 "crewhall $version" ""
 
 step "XDG_DATA_HOME is honoured"
 run xdg_install "PATH=$base_path" "XDG_DATA_HOME=$tmp/xdg" "CREWHALL_RELEASE_BASE=$good_base" -- crewhall-install
-expect xdg_install 0 "installed crewhall $version at $tmp/xdg/crewhall/bin/crewhall-$version" ""
+expect xdg_install 0 "installed crewhall $version at $tmp/xdg/crewhall/bin/crewhall-$version
+linked $HOME/.local/bin/crewhall for your terminal
+note: $HOME/.local/bin is not on your PATH; add it to use crewhall in your own terminal" ""
+
+step "a crewhall in ~/.local/bin that is not Crewhall's is left alone"
+mv "$HOME/.local/bin/crewhall" "$tmp/link.saved"
+printf '#!/bin/sh\necho mine\n' >"$HOME/.local/bin/crewhall"
+run foreign "PATH=$base_path" "CREWHALL_RELEASE_BASE=$good_base" -- crewhall-install
+expect foreign 0 "installed crewhall $version at $HOME/$installed_rel
+left $HOME/.local/bin/crewhall alone: it is not Crewhall's" ""
+[ "$(sed -n 2p "$HOME/.local/bin/crewhall")" = "echo mine" ] || fail "a foreign crewhall was replaced"
+rm "$HOME/.local/bin/crewhall" && mv "$tmp/link.saved" "$HOME/.local/bin/crewhall"
 run xdg_after "PATH=$base_path" "XDG_DATA_HOME=$tmp/xdg" -- crewhall --version
 expect xdg_after 0 "crewhall $version" ""
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Fetches the crewhall binary for this plugin version from the project's GitHub release, checks its sha256 against
-# the release's SHA256SUMS, and saves it where the launcher looks. No sudo; writes only there and to a temp dir.
+# the release's SHA256SUMS, and saves it where the launcher looks, with a link in ~/.local/bin for the terminal.
+# No sudo; writes only those two places and a temp dir.
 set -eu
 
 cargo_route='cargo install --git https://github.com/dangerdevoloper-cloud/crewhall_ai'
@@ -66,3 +67,25 @@ chmod 755 "$tmp/x/crewhall"
 mkdir -p "$dest_dir"
 mv -f "$tmp/x/crewhall" "$dest"
 echo "installed crewhall $version at $dest"
+
+# The same binary for the user's own terminal (`crewhall notepad`, `crewhall telegram run`): a link in ~/.local/bin,
+# made or moved only when nothing else owns that name.
+link_dir="$HOME/.local/bin"
+link="$link_dir/crewhall"
+ours=no
+if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+  ours=yes
+elif [ -L "$link" ]; then
+  case "$(readlink "$link")" in */crewhall/bin/crewhall-*) ours=yes ;; esac
+fi
+if [ "$ours" = yes ]; then
+  mkdir -p "$link_dir"
+  ln -sf "$dest" "$link"
+  echo "linked $link for your terminal"
+  case ":$PATH:" in
+    *":$link_dir:"*) ;;
+    *) echo "note: $link_dir is not on your PATH; add it to use crewhall in your own terminal" ;;
+  esac
+else
+  echo "left $link alone: it is not Crewhall's"
+fi
