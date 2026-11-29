@@ -646,7 +646,11 @@ fn permission_question(screen: &str) -> Option<String> {
         regex::Regex::new(r"Do you want to (proceed|make this edit|create|allow|delete|overwrite)")
             .expect("valid pattern")
     });
-    let lines: Vec<&str> = screen.lines().collect();
+    let mut lines: Vec<&str> = screen.lines().collect();
+    // A real dialog sits between two rules: the closing one at the bottom of the screen does not start an area.
+    while lines.last().is_some_and(|l| l.trim().is_empty() || is_rule(l)) {
+        lines.pop();
+    }
     let from = match lines.iter().rposition(|l| is_rule(l)) {
         Some(i) => i + 1,
         None => lines.len().saturating_sub(15),
@@ -1313,6 +1317,20 @@ mod tests {
         for plain in [HISTORY, SUGGESTION, STARTING, SHELL_PROMPT, TRUST_NO, &quoted] {
             assert!(permission_question(plain).is_none(), "{plain}");
         }
+    }
+
+    /// Captured from a real Claude Code worker in ask mode (2026-11-29): the dialog has a rule above and below it,
+    /// and the command box is drawn with dashed `╌` lines.
+    const REAL_PERMISSION: &str = include_str!("../tests/fixtures/real-permission-dialog.txt");
+
+    #[test]
+    fn a_real_permission_dialog_between_two_rules_is_found() {
+        assert_eq!(
+            permission_question(REAL_PERMISSION)
+                .as_deref()
+                .map(|q| q.lines().last()),
+            Some(Some("Do you want to proceed?"))
+        );
     }
 
     #[test]
