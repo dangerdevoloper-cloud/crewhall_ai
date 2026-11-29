@@ -113,6 +113,9 @@ struct Head {
     sidechain: bool,
     #[serde(rename = "isMeta", default)]
     meta: bool,
+    /// The summary Claude Code writes after compacting: the harness's words, not the owner's.
+    #[serde(rename = "isCompactSummary", default)]
+    compact_summary: bool,
 }
 
 #[derive(Deserialize)]
@@ -153,7 +156,7 @@ fn entries_of(raw: &[u8]) -> Vec<Entry> {
         "assistant" => Who::Conductor,
         _ => return vec![],
     };
-    if head.sidechain || head.meta {
+    if head.sidechain || head.meta || head.compact_summary {
         return vec![];
     }
     let Ok(line) = serde_json::from_slice::<Line>(raw) else {
@@ -226,7 +229,7 @@ static SECRETS: LazyLock<Vec<(Regex, String)>> = LazyLock::new(|| {
         (r"\bxox[bp]-[A-Za-z0-9-]{8,}", MASK.to_string()),
         (r"\bAKIA[0-9A-Z]{16}\b", MASK.to_string()),
         (
-            r#"(?i)(password|token|secret|api_key)(["']?\s*[=:]\s*["']?)[^\s"',;]+"#,
+            r#"(?i)(password|token|secret|api_key)(["']?\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)"#,
             format!("${{1}}${{2}}{MASK}"),
         ),
     ]
@@ -272,6 +275,8 @@ mod tests {
         r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Use gho_FAKEfake0123456789abcd, xoxb-1234-FAKEfake, AKIAIOSFODNN7EXAMPLE, Authorization: Bearer RkFLRWZha2UwMTIzNDU2Nzg5YWJjZGVm and api_key: abc123 then secret=xyz"}]},"timestamp":"2026-11-29T05:00:09.000Z"}"#,
         "\n",
         r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"a subagent's words"}]},"timestamp":"2026-11-29T05:00:10.000Z"}"#,
+        "\n",
+        r#"{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued from a previous conversation."},"timestamp":"2026-11-29T05:00:11.000Z"}"#,
         "\n",
         r#"{"type":"api-request-blob","message":{"role":"assistant","content":[{"type":"text","text":"a request copy"}]}}"#,
         "\n",
@@ -345,7 +350,9 @@ mod tests {
             ("password=hunter2", "password=•••"),
             ("PASSWORD: hunter2", "PASSWORD: •••"),
             ("access_token=abc.def", "access_token=•••"),
-            (r#"{"secret": "s3cr3t", "n": 1}"#, r#"{"secret": "•••", "n": 1}"#),
+            (r#"{"secret": "s3cr3t", "n": 1}"#, r#"{"secret": •••, "n": 1}"#),
+            (r#"password="two words" next"#, "password=••• next"),
+            ("PGPASSWORD='a b c' psql", "PGPASSWORD=••• psql"),
             ("api_key:abc123", "api_key:•••"),
             (
                 "Authorization: Bearer RkFLRWZha2UwMTIzNDU2Nzg5",

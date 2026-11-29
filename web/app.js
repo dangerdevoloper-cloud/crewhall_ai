@@ -418,7 +418,7 @@
         ${ho ? `<div class="perm"><button class="btn small" data-act="review" data-id="${esc(ho.message)}" data-key="pr-${esc(w.id)}">Review hand-over</button></div>` : ''}
         <label class="prompt"><span class="p" aria-hidden="true">›</span><input data-say="${esc(w.id)}" data-key="say-${esc(w.id)}" autocomplete="off" placeholder="Message ${esc(w.name)} directly (${esc(w.cli)})" aria-label="Message ${esc(w.name)}"></label>
         <div class="sline"><span class="ink">${esc(modelOf(w))}</span><span class="sep">│</span>${areasOf(w) ? `<span class="c-a${(i % 8) + 1} shrink">${esc(areasOf(w))}</span><span class="sep">│</span>` : ''}<span class="c-a${(i % 8) + 1} shrink">${esc(t ? t.branch : 'no branch')}</span><span class="sep">│</span>${meter(w, 40, ' ctx')}<span class="spacer"></span>${elapsed(w)}${w.task_started && w.since ? '<span class="sep since">│</span>' : ''}${w.since ? `<span class="since">since ${esc(clock(w.since))}</span>` : ''}</div>
-        <div class="sline2"><span class="bp">${auto ? '▸▸ conductor decides' : 'permissions: ask'}</span><span>·</span><span class="shrink">${esc(t && t.brief ? t.brief : 'no brief')}</span><span>· dispatched by <span class="c-gold" aria-hidden="true">◆</span> conductor</span></div>
+        <div class="sline2"><span class="bp">${auto ? '▸▸ founder' : 'permissions: ask'}</span><span>·</span><span class="shrink">${esc(t && t.brief ? t.brief : 'no brief')}</span><span>· dispatched by <span class="c-gold" aria-hidden="true">◆</span> conductor</span></div>
       </section>`;
     }).join('') || '<p class="hint panel">No workers yet.</p>');
     if (changed) {

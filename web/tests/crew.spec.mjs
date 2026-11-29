@@ -61,7 +61,7 @@ test('the pane\'s second line shows who decides permissions, the brief and the d
   await expect(pane(page, 'Dana').locator('.sline2')).toContainText('crew/briefs/r4-tasks.md');
   await expect(page.locator('.sline2').filter({ hasText: 'shell' })).toHaveCount(0);
   await page.getByRole('button', { name: 'Founder' }).click();
-  await expect(line.locator('.bp')).toHaveText('▸▸ conductor decides');
+  await expect(line.locator('.bp')).toHaveText('▸▸ founder');
 });
 
 test('the conductor status line carries the conductor\'s own context meter', async ({ page }) => {

@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use crate::cli::{AssignArgs, CrewAddArgs, GateArgs, LaunchArgs, NotepadArgs, SendBackArgs, TaskRef};
 use crate::ctx::Ctx;
 use crate::launch::Tools;
-use crate::model::{GateResult, Message, MessageKind};
+use crate::model::{ConductorSession, GateResult, Message, MessageKind};
 use crate::{brief, core, crew, gate, launch, report, store, tasks};
 
 #[path = "transcript.rs"]
@@ -366,15 +366,6 @@ fn api(ctx: &Ctx, tools: &Tools, method: &str, path: &str, q: &Query, body: &[u8
 
 // ---------- the conductor's conversation ----------
 
-/// `.run/conductor.json`, written when the conductor's session starts.
-#[derive(Deserialize, Default)]
-struct ConductorSession {
-    #[serde(default)]
-    session_id: String,
-    #[serde(default)]
-    transcript: PathBuf,
-}
-
 /// The conductor's transcript entries after byte `after` (D26). The page starts again when `session` changes or
 /// `reset` is true.
 fn conductor_feed(ctx: &Ctx, after: Option<&str>) -> Answer {
@@ -388,8 +379,10 @@ fn conductor_feed(ctx: &Ctx, after: Option<&str>) -> Answer {
     if !path.exists() {
         return Ok(json!({ "entries": [], "note": "the conductor has not started yet" }));
     }
-    let c: ConductorSession = store::read_json(&path).map_err(internal)?;
-    let feed = transcript::read_after(&c.transcript, after).map_err(internal)?;
+    let text = fs::read_to_string(&path).map_err(|e| internal(anyhow!("reading {}: {e}", path.display())))?;
+    let c: ConductorSession =
+        serde_json::from_str(&text).map_err(|e| internal(anyhow!("parsing {}: {e}", path.display())))?;
+    let feed = transcript::read_after(Path::new(&c.transcript), after).map_err(internal)?;
     Ok(json!({ "entries": feed.entries, "next": feed.next, "reset": feed.reset, "session": c.session_id }))
 }
 
@@ -1480,5 +1473,12 @@ mod tests {
         assert_eq!(at_end["entries"], json!([]));
 
         refused(&call(ctx, "GET", "/api/conductor?after=soon", Value::Null), 400);
+
+        // A hook event without a session id still names the transcript.
+        let no_id = json!({ "session_id": null, "transcript": path, "updated": "2026-11-29T05:01:00Z" });
+        store::write_json(&ctx.run_dir().join("conductor.json"), &no_id).unwrap();
+        let r = ok(ctx, "GET", "/api/conductor", Value::Null);
+        assert_eq!(r["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(r["session"], Value::Null);
     }
 }
