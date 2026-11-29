@@ -1,5 +1,5 @@
 {
   "mcpServers": {
-    "crewhall": { "command": "crewhall", "args": ["mcp"] }
+    "crewhall": { "command": "${CLAUDE_PLUGIN_ROOT}/bin/crewhall", "args": ["mcp"] }
   }
 }

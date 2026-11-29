@@ -1,0 +1,97 @@
+# Release builds: on a v* tag, build the binary for the four targets the plugin's crewhall-install knows,
+# write SHA256SUMS, and publish them as the GitHub release the installer downloads from.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        name: The tag, Cargo.toml and plugin.json name the same version
+        run: |
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          plugin_version="$(jq -r .version plugin/.claude-plugin/plugin.json)"
+          echo "tag $GITHUB_REF_NAME, Cargo.toml $cargo_version, plugin.json $plugin_version"
+          if [ "$GITHUB_REF_NAME" != "v$cargo_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME is not v$cargo_version from Cargo.toml"; exit 1
+          fi
+          if [ "$plugin_version" != "$cargo_version" ]; then
+            echo "::error::plugin.json has $plugin_version, Cargo.toml has $cargo_version"; exit 1
+          fi
+          echo "version=$cargo_version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, cross: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, cross: false }
+          - { target: x86_64-apple-darwin, os: macos-latest, cross: false }
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - if: matrix.cross
+        name: Build (musl Linux, with cross)
+        run: cross build --release --locked --target "$TARGET"
+      - if: ${{ !matrix.cross }}
+        name: Build (macOS)
+        run: |
+          rustup target add "$TARGET"
+          cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -czf "dist/crewhall-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" crewhall
+          tar -tzf "dist/crewhall-$VERSION-$TARGET.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crewhall-${{ matrix.target }}
+          path: dist/crewhall-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: crewhall-*
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum crewhall-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the GitHub release
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Crewhall $VERSION" \
+            --generate-notes
