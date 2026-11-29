@@ -14,5 +14,6 @@
   ],
   "homepage": "https://github.com/dangerdevoloper-cloud/crewhall_ai",
   "repository": "https://github.com/dangerdevoloper-cloud/crewhall_ai",
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "types": "./ui/types/index.d.ts"
 }

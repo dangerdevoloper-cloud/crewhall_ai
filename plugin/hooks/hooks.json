@@ -25,5 +25,6 @@
     "SessionEnd": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/crewhall\" hook SessionEnd", "timeout": 10 }] }
     ]
-  }
+  },
+  "modules": ["../ui/register.tsx"]
 }
