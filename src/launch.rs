@@ -399,7 +399,7 @@ fn write_mcp_config(ctx: &Ctx, t: &Tools, w: &Worker) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -723,7 +723,8 @@ fn run_to(ctx: &Ctx, who: &str, command: &[String], out: &mut dyn Write) -> Resu
     let w = worker(ctx, who)?;
     let task = open_task(ctx, &w, None)?;
     let (program, args) = command.split_first().context("no command to run")?;
-    crate::guards::refuse_owner_only(&command.join(" "), Path::new(&task.worktree))?;
+    // The arguments run as they are (never through a shell), so they are judged quoted.
+    crate::guards::refuse_owner_only(&crate::guards::shell_line(command), Path::new(&task.worktree))?;
     let log_path = ctx.run_dir().join("logs").join(format!("{}.log", w.id));
     fs::create_dir_all(log_path.parent().expect("logs dir"))?;
     let mut log = OpenOptions::new()
@@ -1503,7 +1504,8 @@ mod tests {
         let task = eve(&e);
         let keep = Path::new(&task.worktree).join("src");
         fs::create_dir_all(&keep).unwrap();
-        for cmd in [vec!["rm", "-rf", "src"], vec!["sh", "-c", "rm -rf src"]] {
+        let hidden = vec!["env", "X='", "sh", "-c", "rm -rf src", "'"];
+        for cmd in [vec!["rm", "-rf", "src"], vec!["sh", "-c", "rm -rf src"], hidden] {
             let cmd: Vec<String> = cmd.into_iter().map(String::from).collect();
             let err = run(&e.ctx, "eve", &cmd).unwrap_err();
             assert!(

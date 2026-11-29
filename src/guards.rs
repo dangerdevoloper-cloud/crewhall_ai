@@ -264,10 +264,21 @@ pub(crate) fn refuse_owner_only(cmd: &str, cwd: &Path) -> Result<()> {
     }
 }
 
+/// Arguments that run as they are, as one shell line: each one quoted, so a stray quote in one cannot hide the
+/// next from the classifier.
+pub(crate) fn shell_line(args: &[String]) -> String {
+    let quoted: Vec<String> = args.iter().map(|a| crate::launch::sh_quote(a)).collect();
+    quoted.join(" ")
+}
+
 /// One argument is a shell line and runs through `sh -c` as given; several run as they are, quoting kept.
 fn run_heavy(ctx: &Ctx, command: &[String], free_kb: u64, who: &str, cwd: &Path) -> Result<i32> {
     let script = command.join(" ");
-    refuse_owner_only(&script, cwd)?;
+    let judged = match command {
+        [line] => line.clone(),
+        _ => shell_line(command),
+    };
+    refuse_owner_only(&judged, cwd)?;
     let (program, args) = match command {
         [line] => ("sh", vec!["-c", line.as_str()]),
         [program, args @ ..] => (program.as_str(), args.iter().map(String::as_str).collect()),
@@ -513,7 +524,9 @@ mod tests {
         fs::create_dir_all(&victim).unwrap();
         let v = victim.display().to_string();
         for who in ["ava", CONDUCTOR] {
-            for cmd in [vec![format!("rm -rf '{v}'")], parts(&["rm", "-rf", &v])] {
+            // Stray quotes in the arguments must not hide the command from the classifier when joined.
+            let hidden = parts(&["env", "X='", "sh", "-c", &format!("rm -rf '{v}'"), "'"]);
+            for cmd in [vec![format!("rm -rf '{v}'")], parts(&["rm", "-rf", &v]), hidden] {
                 let err = run_heavy(&e.ctx, &cmd, 6 * gb, who, &e.ctx.root)
                     .unwrap_err()
                     .to_string();
