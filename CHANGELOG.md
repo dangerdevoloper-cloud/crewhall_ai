@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0 (2026-11-29)
+
+- **Founder mode** replaces "conductor decides" (`auto` still works). When the owner hands over, in any language,
+  the conductor switches at once and never stops to ask. It answers the workers, allows, reviews, gates, merges and
+  pushes, waits for the next event with `crewhall wait` at no token cost, and logs every call. When the owner is
+  back it shows what it decided.
+- **Deploys and restarts** are owner-only, in every mode. The owner allows one with `crewhall grant deploy|restart`
+  (from the prompt with `!`, from Telegram, or in the terminal); a grant is used once.
+- **Inside Claude Code:** a one-line Crewhall band above the prompt, a toast when someone needs you, and an optional
+  pane (`/crewhall-panel`). Nothing shows in a project without `crew/`.
+- **Console:** the conductor's conversation live on the Conductor tab, with secrets masked.
+- **`crewhall grid --open`:** a workers-only terminal window in the Conclave look.
+- `crewhall status --json`.
+
 ## 0.1.1 (2026-11-29)
 
 - The main command is `/crewhall:start`. Claude Code names plugin commands `plugin:command`, so a bare `/crewhall`
