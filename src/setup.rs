@@ -244,11 +244,12 @@ fn which(name: &str, path: &OsStr) -> Option<PathBuf> {
 }
 
 /// Playwright's chromium folder under `~/.cache/ms-playwright`.
+/// Playwright's browser cache: `~/.cache/ms-playwright` on Linux, `~/Library/Caches/ms-playwright` on macOS.
 fn chromium(home: &Path) -> Option<String> {
-    let dir = home.join(".cache/ms-playwright");
-    fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
+    [".cache/ms-playwright", "Library/Caches/ms-playwright"]
+        .iter()
+        .filter_map(|d| fs::read_dir(home.join(d)).ok())
+        .flat_map(|entries| entries.filter_map(|e| e.ok()))
         .find(|e| e.file_name().to_string_lossy().starts_with("chromium") && e.path().is_dir())
         .map(|e| e.path().display().to_string())
 }
@@ -717,5 +718,15 @@ mod tests {
         let r = crate::init::init(&e.ctx, false).unwrap();
         assert!(r.hook.contains("installed"), "{}", r.hook);
         assert!(e.ctx.root.join(".git/hooks/pre-push").is_file());
+    }
+
+    #[test]
+    fn chromium_is_found_in_the_macos_cache_too() {
+        let e = env();
+        let home = e.ctx.root.join("home");
+        assert_eq!(chromium(&home), None);
+        let mac = home.join("Library/Caches/ms-playwright/chromium-1243");
+        fs::create_dir_all(&mac).unwrap();
+        assert_eq!(chromium(&home), Some(mac.display().to_string()));
     }
 }
