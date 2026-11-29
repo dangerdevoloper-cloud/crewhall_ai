@@ -7,7 +7,8 @@
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -37,8 +38,8 @@ pub fn run(ctx: &Ctx, c: &TelegramCmd) -> Result<()> {
     run_with(ctx, c, &api_base())
 }
 
-/// `run` with the API base passed in. `Run` with a `chat_id` never returns; without one it returns after the
-/// first `/start`.
+/// `run` with the API base passed in. `Run` with a `chat_id` never returns; without one it saves the owner from the
+/// first private `/start` and returns.
 fn run_with(ctx: &Ctx, c: &TelegramCmd, base: &str) -> Result<()> {
     let path = config_path(ctx);
     let cfg = load_config(&path)?;
@@ -55,18 +56,26 @@ fn run_with(ctx: &Ctx, c: &TelegramCmd, base: &str) -> Result<()> {
             println!("sent a test message to chat {chat}");
             Ok(())
         }
-        TelegramCmd::Run => match cfg.chat_id {
-            Some(chat) => serve(ctx, &api, chat),
+        TelegramCmd::Run => bot_lock(ctx, &cfg.token, || match cfg.owner() {
+            Some(owner) => serve(ctx, &api, owner),
             None => {
-                println!("No chat_id in {} yet: send /start to the bot.", path.display());
+                println!(
+                    "No chat_id in {} yet: send /start to the bot in a private chat.",
+                    path.display()
+                );
                 loop {
-                    if let Some(chat) = first_start(ctx, &api)? {
-                        println!("Your chat id is {chat}. Add `chat_id = {chat}` to {}.", path.display());
+                    if let Some(owner) = first_start(ctx, &api)? {
+                        save_owner(&path, &cfg.token, owner)?;
+                        println!(
+                            "Saved your chat {} in {}. Run `crewhall telegram run` again to start the bot.",
+                            owner.chat,
+                            path.display()
+                        );
                         return Ok(());
                     }
                 }
             }
-        },
+        }),
     }
 }
 
@@ -80,12 +89,39 @@ fn api_base() -> String {
 struct Config {
     token: String,
     chat_id: Option<i64>,
+    user_id: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RawConfig {
     token: String,
     chat_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<i64>,
+}
+
+/// Who the bot answers: the owner's private chat, and the owner as the sender.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Owner {
+    chat: i64,
+    user: i64,
+}
+
+impl Owner {
+    /// Whether an update's `chat` and `from` are both the owner's. A missing id never matches.
+    fn sent(&self, chat: &Value, from: &Value) -> bool {
+        chat["id"].as_i64() == Some(self.chat) && from["id"].as_i64() == Some(self.user)
+    }
+}
+
+impl Config {
+    /// A config with only `chat_id` names a private chat, where the user id is the chat id.
+    fn owner(&self) -> Option<Owner> {
+        self.chat_id.map(|chat| Owner {
+            chat,
+            user: self.user_id.unwrap_or(chat),
+        })
+    }
 }
 
 fn config_path(ctx: &Ctx) -> PathBuf {
@@ -120,12 +156,64 @@ fn load_config(path: &Path) -> Result<Config> {
     Ok(Config {
         token: raw.token.trim().to_string(),
         chat_id: raw.chat_id,
+        user_id: raw.user_id,
     })
+}
+
+/// Rewrite the config with the owner's ids. The file is created 0600 before the token is written, then renamed into
+/// place, so the token is never readable by others.
+fn save_owner(path: &Path, token: &str, owner: Owner) -> Result<()> {
+    let raw = RawConfig {
+        token: token.to_string(),
+        chat_id: Some(owner.chat),
+        user_id: Some(owner.user),
+    };
+    let text = toml::to_string(&raw).map_err(|_| anyhow!("cannot write {}", path.display()))?;
+    let tmp = path.with_extension("toml.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| anyhow!("cannot write {}", tmp.display()))?;
+    f.write_all(text.as_bytes())
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|_| anyhow!("cannot write {}", path.display()))
 }
 
 fn require_chat(cfg: &Config) -> Result<i64> {
     cfg.chat_id
         .ok_or_else(|| anyhow!("no chat_id in telegram.toml: run `crewhall telegram run` and send /start to the bot"))
+}
+
+/// Run `f` as the only bot for this token: Telegram hands each update to one poller, so a second bot would steal
+/// the first one's updates. The lock in the config home is named by a hash of the token, never the token, and holds
+/// the repository root of the bot that runs.
+fn bot_lock(ctx: &Ctx, token: &str, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    let lock = ctx.config_home.join(format!(".telegram-{}.lock", short_hash(token)));
+    let ran = store::try_with_lock(&lock, || {
+        std::fs::write(&lock, ctx.root.display().to_string())?;
+        f()
+    })?;
+    if ran.is_none() {
+        let holder = std::fs::read_to_string(&lock).unwrap_or_default();
+        bail!("the bot is already running for {}", holder.trim());
+    }
+    Ok(())
+}
+
+/// First 8 hex digits of a 64-bit FNV-1a hash: stable across builds, so a button outlives a rebuild.
+fn short_hash(s: &str) -> String {
+    let h = s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{h:016x}")[..8].to_string()
+}
+
+/// The tag every button of this repository carries.
+fn repo_tag(ctx: &Ctx) -> String {
+    short_hash(&ctx.root.to_string_lossy())
 }
 
 // ---------- the API ----------
@@ -157,10 +245,12 @@ impl Api {
                     .ok()
                     .and_then(|v| v["description"].as_str().map(str::to_string))
                     .unwrap_or_default();
-                bail!(
-                    "Telegram {method} failed: {code} {}",
-                    desc.replace(&self.token, "<token>")
-                );
+                return Err(ApiError {
+                    method: method.to_string(),
+                    code,
+                    desc: desc.replace(&self.token, "<token>"),
+                }
+                .into());
             }
             Err(ureq::Error::Transport(t)) => bail!("Telegram {method} failed: {}", t.kind()),
         };
@@ -174,9 +264,42 @@ impl Api {
     }
 }
 
+/// The Bot API refused a call with this status. The description is already token-free.
+#[derive(Debug)]
+struct ApiError {
+    method: String,
+    code: u16,
+    desc: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Telegram {} failed: {} {}", self.method, self.code, self.desc)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+/// 400 Bad Request: Telegram refuses the message itself, so sending it again cannot help.
+fn refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ApiError>().is_some_and(|a| a.code == 400)
+}
+
+/// Telegram takes at most 4096 characters; a longer text is cut to `MAX_TEXT` with "…".
+const MAX_TEXT: usize = 4000;
+
+fn cut(text: &str) -> String {
+    if text.chars().count() <= MAX_TEXT {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(MAX_TEXT - 1).collect();
+    out.push('…');
+    out
+}
+
 /// Plain text on purpose: no parse_mode, so underscores in states and titles never break a message.
 fn send(api: &Api, chat: i64, text: &str, buttons: Option<Value>) -> Result<()> {
-    let mut body = json!({"chat_id": chat, "text": text});
+    let mut body = json!({"chat_id": chat, "text": cut(text)});
     if let Some(b) = buttons {
         body["reply_markup"] = json!({ "inline_keyboard": [b] });
     }
@@ -248,11 +371,11 @@ fn notify_with(ctx: &Ctx, text: &str, base: &str) -> Result<()> {
 
 // ---------- the bot ----------
 
-fn serve(ctx: &Ctx, api: &Api, chat: i64) -> Result<()> {
-    println!("Telegram bot running for chat {chat}; stop it with Ctrl-C.");
+fn serve(ctx: &Ctx, api: &Api, owner: Owner) -> Result<()> {
+    println!("Telegram bot running for chat {}; stop it with Ctrl-C.", owner.chat);
     let mut last_push: Option<Instant> = None;
     loop {
-        if let Err(e) = round(ctx, api, chat, &mut last_push, POLL_SECS) {
+        if let Err(e) = round(ctx, api, owner, &mut last_push, POLL_SECS) {
             eprintln!("crewhall: telegram: {e:#}");
             std::thread::sleep(Duration::from_secs(5));
         }
@@ -260,14 +383,14 @@ fn serve(ctx: &Ctx, api: &Api, chat: i64) -> Result<()> {
 }
 
 /// One round of the loop: push new items when `PUSH_EVERY` has passed since the last push, then one poll.
-fn round(ctx: &Ctx, api: &Api, chat: i64, last_push: &mut Option<Instant>, timeout: u64) -> Result<()> {
+fn round(ctx: &Ctx, api: &Api, owner: Owner, last_push: &mut Option<Instant>, timeout: u64) -> Result<()> {
     if last_push.is_none_or(|t| t.elapsed() >= PUSH_EVERY) {
-        if let Err(e) = push_new(ctx, api, chat) {
+        if let Err(e) = push_new(ctx, api, owner.chat) {
             eprintln!("crewhall: telegram push: {e:#}");
         }
         *last_push = Some(Instant::now());
     }
-    poll_once(ctx, api, chat, timeout)
+    poll_once(ctx, api, owner, timeout)
 }
 
 fn get_updates(ctx: &Ctx, api: &Api, timeout: u64) -> Result<Vec<Value>> {
@@ -287,31 +410,38 @@ fn next_offset(updates: &[Value], current: i64) -> i64 {
         .fold(current, i64::max)
 }
 
-/// Before `chat_id` is set: the chat id of the first `/start`; nothing is answered.
-fn first_start(ctx: &Ctx, api: &Api) -> Result<Option<i64>> {
+/// Before `chat_id` is set: the chat and sender of the first `/start` in a private chat; nothing is answered. A
+/// `/start` in a group names no owner, since anyone in the group could have sent it.
+fn first_start(ctx: &Ctx, api: &Api) -> Result<Option<Owner>> {
     let updates = get_updates(ctx, api, POLL_SECS)?;
     let offset = next_offset(&updates, load_state(ctx)?.offset);
     update_state(ctx, |s| s.offset = offset)?;
     Ok(updates.iter().find_map(|u| {
         let m = &u["message"];
         let start = m["text"].as_str().is_some_and(|t| t.trim().starts_with("/start"));
-        if start { m["chat"]["id"].as_i64() } else { None }
+        if !start || m["chat"]["type"].as_str() != Some("private") {
+            return None;
+        }
+        Some(Owner {
+            chat: m["chat"]["id"].as_i64()?,
+            user: m["from"]["id"].as_i64()?,
+        })
     }))
 }
 
-/// One `getUpdates` and its answers. Updates from any chat but the owner's are skipped without a reply, and the
-/// offset moves past every update, so a bad one is never read again.
-fn poll_once(ctx: &Ctx, api: &Api, chat: i64, timeout: u64) -> Result<()> {
+/// One `getUpdates` and its answers. An update counts only when both its chat and its sender are the owner's; any
+/// other is skipped without a reply, and the offset moves past every update, so a bad one is never read again.
+fn poll_once(ctx: &Ctx, api: &Api, owner: Owner, timeout: u64) -> Result<()> {
     let updates = get_updates(ctx, api, timeout)?;
     let mut state = load_state(ctx)?;
     for u in &updates {
         let result = if let Some(m) = u.get("message") {
-            if m["chat"]["id"].as_i64() != Some(chat) {
+            if !owner.sent(&m["chat"], &m["from"]) {
                 continue;
             }
             on_text(ctx, &mut state.send_back, m["text"].as_str().unwrap_or("").trim())
         } else if let Some(q) = u.get("callback_query") {
-            if q["message"]["chat"]["id"].as_i64() != Some(chat) {
+            if !owner.sent(&q["message"]["chat"], &q["from"]) {
                 continue;
             }
             if let Some(id) = q["id"].as_str() {
@@ -328,7 +458,7 @@ fn poll_once(ctx: &Ctx, api: &Api, chat: i64, timeout: u64) -> Result<()> {
         let replies = result.unwrap_or_else(|e| vec![(format!("Could not do that: {e:#}"), None)]);
         for (text, buttons) in replies {
             // A reply that fails is reported, never retried: the action is done and the offset must move on.
-            report_failure(send(api, chat, &text, buttons));
+            report_failure(send(api, owner.chat, &text, buttons));
         }
     }
     let offset = next_offset(&updates, state.offset);
@@ -381,7 +511,8 @@ fn on_text(ctx: &Ctx, send_back: &mut Option<String>, text: &str) -> Result<Vec<
             if r.waiting.is_empty() {
                 return one("Nothing waits for you.");
             }
-            Ok(r.waiting.iter().map(item).collect())
+            let tag = repo_tag(ctx);
+            Ok(r.waiting.iter().map(|w| item(w, &tag)).collect())
         }
         "/mode" if arg.is_empty() => one(format!("Mode: {}", mode_name(report::load_settings(ctx)?.mode))),
         "/mode" => one(format!("Mode set to {}.", mode_name(report::set_mode(ctx, arg)?))),
@@ -410,8 +541,14 @@ fn new_task(ctx: &Ctx, text: &str) -> Result<Vec<Reply>> {
     one("Sent to the conductor.")
 }
 
+/// Button data is `<repo tag>:<action>:<id>`. A button without this repository's tag (another project's, or one
+/// sent before buttons carried a tag) does nothing.
 fn on_button(ctx: &Ctx, send_back: &mut Option<String>, data: &str) -> Result<Vec<Reply>> {
-    let Some((action, id)) = data.split_once(':') else {
+    let tag = repo_tag(ctx);
+    let Some(rest) = data.strip_prefix(&tag).and_then(|r| r.strip_prefix(':')) else {
+        return one("This button belongs to another project.");
+    };
+    let Some((action, id)) = rest.split_once(':') else {
         bail!("unknown button");
     };
     match action {
@@ -435,16 +572,24 @@ fn on_button(ctx: &Ctx, send_back: &mut Option<String>, data: &str) -> Result<Ve
     }
 }
 
-/// Push each Alert and owner-only item not pushed before, with the same buttons as `/waiting`.
+/// Push each Alert and owner-only item not pushed before, with the same buttons as `/waiting`. A push that fails is
+/// reported and skipped, so one item never stops the rest. One Telegram refuses (400) is marked pushed so it does
+/// not block the queue; any other failure is tried again next round. The item stays in the owner's inbox either way.
 fn push_new(ctx: &Ctx, api: &Api, chat: i64) -> Result<()> {
     let pushed = load_state(ctx)?.pushed;
+    let tag = repo_tag(ctx);
     for w in report::build(ctx)?.waiting {
         let Some(id) = w.message.clone() else { continue };
         if !matches!(w.kind.as_str(), "alert" | "owner_only") || pushed.contains(&id) {
             continue;
         }
-        let (text, buttons) = item(&w);
-        send(api, chat, &text, buttons)?;
+        let (text, buttons) = item(&w, &tag);
+        if let Err(e) = send(api, chat, &text, buttons) {
+            eprintln!("crewhall: telegram push of {id}: {e:#}");
+            if !refused(&e) {
+                continue;
+            }
+        }
         update_state(ctx, |s| s.pushed.push(id))?;
     }
     Ok(())
@@ -501,8 +646,9 @@ fn summary_text(r: &Report) -> String {
     )
 }
 
-/// One waiting item as a message, with buttons for an owner-only request or (in ask mode) a hand-over.
-fn item(w: &WaitItem) -> Reply {
+/// One waiting item as a message, with buttons for an owner-only request or (in ask mode) a hand-over. Each
+/// button's data starts with the repository's `tag`.
+fn item(w: &WaitItem, tag: &str) -> Reply {
     let label = match w.kind.as_str() {
         "owner_only" => "Only you",
         "handover" => "Hand-over",
@@ -513,7 +659,7 @@ fn item(w: &WaitItem) -> Reply {
     };
     let task = w.task.as_deref().map(|t| format!(" ({t})")).unwrap_or_default();
     let text = format!("{label} · {}{task}: {}", w.from, w.text);
-    let button = |t: &str, d: String| json!({"text": t, "callback_data": d});
+    let button = |t: &str, d: String| json!({"text": t, "callback_data": format!("{tag}:{d}")});
     let buttons = match (w.kind.as_str(), &w.message, &w.task) {
         ("owner_only", Some(id), _) => Some(json!([
             button("Done it myself", format!("done:{id}")),
@@ -540,6 +686,10 @@ mod tests {
 
     const TOKEN: &str = "123456:SECRET-token-value";
     const OWNER: i64 = 42;
+    const ME: Owner = Owner {
+        chat: OWNER,
+        user: OWNER,
+    };
 
     /// A fake Telegram API on 127.0.0.1. It records every call (method and JSON body) before answering, returns
     /// `updates` from the first getUpdates and an empty list after, and answers every other method at once.
@@ -557,6 +707,11 @@ mod tests {
 
     impl Fake {
         fn start(updates: Value, fail: Option<&'static str>) -> Fake {
+            Fake::failing(updates, move |method, _| (fail == Some(method)).then_some(401))
+        }
+
+        /// Like `start`, but `fail` picks the status (if any) each call is refused with, from its method and body.
+        fn failing(updates: Value, fail: impl Fn(&str, &Value) -> Option<u16> + Send + 'static) -> Fake {
             let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
             let base = format!("http://{}", server.server_addr().to_ip().unwrap());
             let calls = Arc::new(Mutex::new(vec![]));
@@ -569,12 +724,10 @@ mod tests {
                     let mut body = String::new();
                     req.as_reader().read_to_string(&mut body).unwrap();
                     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let refused = fail(&method, &body);
                     c.lock().unwrap().push((path, method.clone(), body));
-                    let (code, answer) = if fail == Some(method.as_str()) {
-                        (
-                            401,
-                            json!({"ok": false, "error_code": 401, "description": "Unauthorized"}),
-                        )
+                    let (code, answer) = if let Some(code) = refused {
+                        (code, json!({"ok": false, "error_code": code, "description": "Refused"}))
                     } else if method == "getUpdates" {
                         (200, json!({"ok": true, "result": pending.take().unwrap_or(json!([]))}))
                     } else {
@@ -614,8 +767,15 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// A text from user `chat` in their private chat (a private chat's id is the user's id).
     fn text_from(chat: i64, id: i64, text: &str) -> Value {
-        json!({"update_id": id, "message": {"message_id": id, "chat": {"id": chat}, "text": text}})
+        json!({"update_id": id, "message": {"message_id": id,
+            "chat": {"id": chat, "type": "private"}, "from": {"id": chat}, "text": text}})
+    }
+
+    /// Button data as this repository's buttons carry it.
+    fn tagged(ctx: &Ctx, data: &str) -> String {
+        format!("{}:{data}", repo_tag(ctx))
     }
 
     /// The owner pressing an inline button.
@@ -626,7 +786,7 @@ mod tests {
     fn press_in(chat: i64, id: i64, data: &str) -> Value {
         json!({"update_id": id, "callback_query": {
             "id": format!("cb{id}"), "from": {"id": chat}, "data": data,
-            "message": {"message_id": id, "chat": {"id": chat}}}})
+            "message": {"message_id": id, "chat": {"id": chat, "type": "private"}}}})
     }
 
     fn add_task(ctx: &Ctx, id: &str, title: &str, state: TaskState) {
@@ -731,7 +891,7 @@ mod tests {
             json!([text_from(99, 1, "/status"), text_from(OWNER, 2, "/status")]),
             None,
         );
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
 
         let sent = fake.sent();
         assert_eq!(sent.len(), 1, "{sent:?}");
@@ -754,8 +914,8 @@ mod tests {
             msg("ava", "owner", MessageKind::OwnerOnly, "push to main\nmore"),
         )
         .unwrap();
-        let fake = Fake::start(json!([press(5, &format!("decline:{id}"))]), None);
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        let fake = Fake::start(json!([press(5, &tagged(&e.ctx, &format!("decline:{id}")))]), None);
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
 
         let told = messages_for(&e.ctx, "ava", true).unwrap();
         assert_eq!(told.len(), 1);
@@ -775,7 +935,7 @@ mod tests {
     fn plain_text_reaches_the_conductor_as_a_note_from_the_owner() {
         let e = env();
         let fake = Fake::start(json!([text_from(OWNER, 1, "add a dark mode")]), None);
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
 
         let got = messages_for(&e.ctx, "conductor", true).unwrap();
         assert_eq!(got.len(), 1);
@@ -792,8 +952,8 @@ mod tests {
             json!([text_from(OWNER, 1, "first"), text_from(OWNER, 2, "second")]),
             Some("sendMessage"),
         );
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
 
         assert_eq!(messages_for(&e.ctx, "conductor", true).unwrap().len(), 2);
         assert_eq!(load_state(&e.ctx).unwrap().offset, 3);
@@ -807,17 +967,17 @@ mod tests {
         let fake = Fake::start(json!([]), None);
         let api = fake.api();
         let mut last = None;
-        round(&e.ctx, &api, OWNER, &mut last, 0).unwrap();
+        round(&e.ctx, &api, ME, &mut last, 0).unwrap();
         assert_eq!(texts(&fake), vec!["Only you · ava (R1): push to main"]);
 
         let mut alert = msg("crewhall", "owner", MessageKind::Alert, "main is red");
         alert.task = None;
         core::post(&e.ctx, alert).unwrap();
-        round(&e.ctx, &api, OWNER, &mut last, 0).unwrap();
+        round(&e.ctx, &api, ME, &mut last, 0).unwrap();
         assert_eq!(fake.sent().len(), 1, "the push is not due yet");
 
         last = Instant::now().checked_sub(PUSH_EVERY);
-        round(&e.ctx, &api, OWNER, &mut last, 0).unwrap();
+        round(&e.ctx, &api, ME, &mut last, 0).unwrap();
         assert_eq!(texts(&fake)[1], "Alert · crewhall: main is red");
         assert_eq!(fake.sent().len(), 2);
         let polls = fake
@@ -835,7 +995,10 @@ mod tests {
         let e = env();
         write_config_for(&e.ctx, 0o600, None);
         let fake = Fake::start(json!([text_from(99, 1, "hello"), text_from(77, 2, "/start")]), None);
-        assert_eq!(first_start(&e.ctx, &fake.api()).unwrap(), Some(77));
+        assert_eq!(
+            first_start(&e.ctx, &fake.api()).unwrap(),
+            Some(Owner { chat: 77, user: 77 })
+        );
         assert!(fake.sent().is_empty());
         assert_eq!(load_state(&e.ctx).unwrap().offset, 3);
 
@@ -873,7 +1036,7 @@ mod tests {
         add_task(&e.ctx, "R2", "Telegram bot", TaskState::Running);
         core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
         let fake = Fake::start(json!([text_from(OWNER, 1, "/summary")]), None);
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
         assert_eq!(
             texts(&fake),
             vec!["Merged today: R1 Login page\nOpen: R2 Telegram bot\nWaiting for you: 1"]
@@ -886,7 +1049,7 @@ mod tests {
         handed_over(&e.ctx, "R2");
         let id = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
         let fake = Fake::start(json!([text_from(OWNER, 1, "/waiting")]), None);
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
 
         let sent = fake.sent();
         assert_eq!(sent.len(), 2, "{sent:?}");
@@ -904,11 +1067,12 @@ mod tests {
             )
         };
         let handover = find("Hand-over · ava (R2): R2 verified at abc123");
-        assert_eq!(row(&handover, 0), ("Accept".into(), "accept:R2".into()));
-        assert_eq!(row(&handover, 1), ("Send back".into(), "back:R2".into()));
+        let tag = |d: &str| tagged(&e.ctx, d);
+        assert_eq!(row(&handover, 0), ("Accept".into(), tag("accept:R2")));
+        assert_eq!(row(&handover, 1), ("Send back".into(), tag("back:R2")));
         let only = find("Only you · ava (R1): push to main");
-        assert_eq!(row(&only, 0), ("Done it myself".into(), format!("done:{id}")));
-        assert_eq!(row(&only, 1), ("Decline".into(), format!("decline:{id}")));
+        assert_eq!(row(&only, 0), ("Done it myself".into(), tag(&format!("done:{id}"))));
+        assert_eq!(row(&only, 1), ("Decline".into(), tag(&format!("decline:{id}"))));
     }
 
     #[test]
@@ -922,7 +1086,7 @@ mod tests {
             ]),
             None,
         );
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
         let t = texts(&fake);
         assert_eq!(t[0], "Mode: ask (you decide)");
         assert_eq!(t[1], "Mode set to auto (the conductor decides).");
@@ -939,9 +1103,9 @@ mod tests {
         let e = env();
         add_worker(&e.ctx, "Ava");
         let id = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
-        let done = format!("done:{id}");
+        let done = tagged(&e.ctx, &format!("done:{id}"));
         let fake = Fake::start(json!([press_in(99, 1, &done), press(2, &done), press(3, &done)]), None);
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
 
         let told = messages_for(&e.ctx, "ava", true).unwrap();
         assert_eq!(told.len(), 1, "one note, from the owner's first press only");
@@ -964,8 +1128,11 @@ mod tests {
     fn accept_button_accepts_the_task_and_it_stops_waiting() {
         let e = env();
         handed_over(&e.ctx, "R2");
-        let fake = Fake::start(json!([press(1, "accept:R2"), text_from(OWNER, 2, "/waiting")]), None);
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        let fake = Fake::start(
+            json!([press(1, &tagged(&e.ctx, "accept:R2")), text_from(OWNER, 2, "/waiting")]),
+            None,
+        );
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
         assert_eq!(task_state(&e.ctx, "R2"), TaskState::Accepted);
         assert_eq!(texts(&fake), vec!["R2 accepted.", "Nothing waits for you."]);
     }
@@ -974,8 +1141,8 @@ mod tests {
     fn send_back_button_takes_the_next_text_as_the_reason() {
         let e = env();
         handed_over(&e.ctx, "R2");
-        let fake = Fake::start(json!([press(1, "back:R2")]), None);
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        let fake = Fake::start(json!([press(1, &tagged(&e.ctx, "back:R2"))]), None);
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
         assert_eq!(
             texts(&fake),
             vec!["Why is R2 sent back? Send the reason as your next message."]
@@ -984,7 +1151,7 @@ mod tests {
 
         // The reason arrives in a later poll: the pending send-back was kept in telegram.json.
         let fake = Fake::start(json!([text_from(OWNER, 2, "the tests are missing")]), None);
-        poll_once(&e.ctx, &fake.api(), OWNER, 0).unwrap();
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
         assert_eq!(texts(&fake), vec!["R2 sent back."]);
         assert_eq!(task_state(&e.ctx, "R2"), TaskState::SentBack);
         let told = messages_for(&e.ctx, "ava", true).unwrap();
@@ -1011,7 +1178,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         let row = &sent[0]["reply_markup"]["inline_keyboard"][0];
         assert_eq!(row[0]["text"], json!("Done it myself"));
-        assert_eq!(row[1]["callback_data"], json!(format!("decline:{id}")));
+        assert_eq!(row[1]["callback_data"], json!(tagged(&e.ctx, &format!("decline:{id}"))));
     }
 
     #[test]
@@ -1055,5 +1222,142 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         let err = load_config(&p).err().unwrap();
         assert!(!format!("{err:#} {err:?}").contains("SECRET"));
+    }
+
+    // R16 item 11: the owner comes from a private /start only, and every update must match chat and sender.
+    #[test]
+    fn the_owner_is_learned_from_a_private_start_and_every_update_must_match_chat_and_sender() {
+        let e = env();
+        write_config_for(&e.ctx, 0o600, None);
+        let group_start = json!({"update_id": 1, "message": {"message_id": 1,
+            "chat": {"id": -100, "type": "group"}, "from": {"id": 55}, "text": "/start"}});
+        let fake = Fake::start(json!([group_start.clone()]), None);
+        assert_eq!(
+            first_start(&e.ctx, &fake.api()).unwrap(),
+            None,
+            "a group /start names no owner"
+        );
+
+        let fake = Fake::start(json!([group_start, text_from(77, 2, "/start")]), None);
+        run_with(&e.ctx, &TelegramCmd::Run, &fake.base).unwrap();
+        assert!(fake.sent().is_empty());
+        let p = config_path(&e.ctx);
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let cfg = load_config(&p).unwrap();
+        assert_eq!(cfg.token, TOKEN);
+        assert_eq!(cfg.owner(), Some(Owner { chat: 77, user: 77 }));
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            saved.contains("chat_id = 77") && saved.contains("user_id = 77"),
+            "{saved}"
+        );
+
+        // An older config with only chat_id answers the owner in that private chat.
+        write_config(&e.ctx, 0o600);
+        assert_eq!(load_config(&p).unwrap().owner(), Some(ME));
+
+        // The owner's chat id with another sender, or with no sender, is ignored without a reply or an answer.
+        let other_sender = json!({"update_id": 3, "message": {"message_id": 3,
+            "chat": {"id": OWNER, "type": "group"}, "from": {"id": 99}, "text": "/status"}});
+        let no_sender = json!({"update_id": 4, "message": {"message_id": 4,
+            "chat": {"id": OWNER, "type": "private"}, "text": "/status"}});
+        let other_press = json!({"update_id": 5, "callback_query": {"id": "cb5", "from": {"id": 99},
+            "data": tagged(&e.ctx, "accept:R2"), "message": {"message_id": 5, "chat": {"id": OWNER}}}});
+        let fake = Fake::start(
+            json!([other_sender, no_sender, other_press, text_from(OWNER, 6, "/help")]),
+            None,
+        );
+        poll_once(&e.ctx, &fake.api(), ME, 0).unwrap();
+        assert_eq!(texts(&fake), vec![HELP]);
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, m, _)| m == "answerCallbackQuery")
+        );
+        assert_eq!(load_state(&e.ctx).unwrap().offset, 7);
+    }
+
+    // R16 item 12: one bot per token, and a button from another repository does nothing.
+    #[test]
+    fn one_bot_per_token_and_a_button_from_another_project_does_nothing() {
+        let a = env();
+        let other = env();
+        let b = Ctx {
+            config_home: a.ctx.config_home.clone(),
+            ..other.ctx.clone()
+        };
+        let err = bot_lock(&a.ctx, TOKEN, || bot_lock(&b, TOKEN, || Ok(())))
+            .err()
+            .unwrap();
+        assert_eq!(
+            format!("{err:#}"),
+            format!("the bot is already running for {}", a.ctx.root.display())
+        );
+        // Another token runs beside it, and a lock given back is free again.
+        bot_lock(&a.ctx, TOKEN, || bot_lock(&b, "777:another-token", || Ok(()))).unwrap();
+        bot_lock(&b, TOKEN, || Ok(())).unwrap();
+        for f in std::fs::read_dir(&a.ctx.config_home).unwrap() {
+            let f = f.unwrap();
+            let name = f.file_name().to_string_lossy().into_owned();
+            let body = std::fs::read_to_string(f.path()).unwrap_or_default();
+            assert!(!name.contains("SECRET") && !body.contains("SECRET"), "{name}: {body}");
+        }
+
+        add_worker(&a.ctx, "Ava");
+        let id = core::post(&a.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "push to main")).unwrap();
+        let tag = repo_tag(&a.ctx);
+        assert_eq!(tag.len(), 8);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(tag, repo_tag(&b));
+        let fake = Fake::start(
+            json!([
+                press(1, &tagged(&b, &format!("done:{id}"))),
+                press(2, &format!("done:{id}"))
+            ]),
+            None,
+        );
+        poll_once(&a.ctx, &fake.api(), ME, 0).unwrap();
+        assert_eq!(texts(&fake), vec!["This button belongs to another project."; 2]);
+        assert!(messages_for(&a.ctx, "ava", true).unwrap().is_empty());
+        assert_eq!(report::build(&a.ctx).unwrap().waiting.len(), 1);
+    }
+
+    // R16 item 13: a failed push is skipped, a refused one is marked sent, and a long body is cut.
+    #[test]
+    fn a_failed_push_is_skipped_a_refused_one_is_marked_sent_and_a_long_body_is_cut() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        let refused = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "refused item")).unwrap();
+        let flaky = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, "flaky item")).unwrap();
+        let long = format!("long {}", "é".repeat(5000));
+        let fine = core::post(&e.ctx, msg("ava", "owner", MessageKind::OwnerOnly, &long)).unwrap();
+        let fake = Fake::failing(json!([]), |method, body| {
+            let text = body["text"].as_str().unwrap_or("");
+            match method {
+                "sendMessage" if text.contains("refused item") => Some(400),
+                "sendMessage" if text.contains("flaky item") => Some(502),
+                _ => None,
+            }
+        });
+        push_new(&e.ctx, &fake.api(), OWNER).unwrap();
+        assert_eq!(fake.sent().len(), 3, "every item was tried");
+        let pushed = load_state(&e.ctx).unwrap().pushed;
+        assert!(pushed.contains(&refused) && pushed.contains(&fine), "{pushed:?}");
+        assert!(!pushed.contains(&flaky), "{pushed:?}");
+        let cut = texts(&fake).pop().unwrap();
+        assert_eq!(cut.chars().count(), 4000);
+        assert!(
+            cut.starts_with("Only you · ava (R1): long éé") && cut.ends_with("é…"),
+            "{cut}"
+        );
+
+        // Only the item that failed for now is tried again.
+        push_new(&e.ctx, &fake.api(), OWNER).unwrap();
+        let sent = texts(&fake);
+        assert_eq!(sent.len(), 4);
+        assert!(sent[3].contains("flaky item"), "{}", sent[3]);
     }
 }
