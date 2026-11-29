@@ -57,7 +57,8 @@ export function workerState(r: CrewReport, w: CrewWorker, now: number): Run {
   }
   if (w.state === 'waiting') return { text: '◐ waiting', color: ownerWaitsOn(r, w) ? COLOR.waiting : COLOR.idle }
   if (currentTask(w)?.state === 'handed_over') return { text: '● handed over', color: COLOR.done }
-  return { text: `○ ${w.state}`, color: COLOR.idle }
+  // A worker that was never launched has no state yet.
+  return { text: w.state === 'unknown' ? '○ not started' : `○ ${w.state}`, color: COLOR.idle }
 }
 
 export const failedSteps = (r: CrewReport) => {
