@@ -7,7 +7,18 @@ use crate::core::{find_worker, load_crew, mark_read, messages_for, post};
 use crate::ctx::Ctx;
 use crate::model::{Message, MessageKind};
 
-pub fn run(ctx: &Ctx, cmd: &InboxCmd) -> Result<()> {
+/// `worker` is the session's `CREWHALL_WORKER`: a worker sends, lists and reads only as itself. Empty or
+/// `conductor` is not a worker.
+pub fn run(ctx: &Ctx, cmd: &InboxCmd, worker: Option<&str>) -> Result<()> {
+    if let Some(w) = worker.filter(|w| !w.trim().is_empty() && *w != "conductor") {
+        let who = match cmd {
+            InboxCmd::List { reader, .. } | InboxCmd::Read { reader, .. } => reader,
+            InboxCmd::Send { from, .. } => from,
+        };
+        if reader_id(ctx, who)? != reader_id(ctx, w)? {
+            bail!("a worker sends and reads as itself: {w} cannot act as {who}");
+        }
+    }
     match cmd {
         InboxCmd::List { reader, unread } => print!("{}", list_text(ctx, reader, *unread)?),
         InboxCmd::Send {
@@ -136,16 +147,96 @@ mod tests {
     }
 
     fn send(ctx: &Ctx, kind: &str) -> Result<()> {
+        send_as(ctx, "Ava", kind, None)
+    }
+
+    fn send_as(ctx: &Ctx, from: &str, kind: &str, worker: Option<&str>) -> Result<()> {
         run(
             ctx,
             &InboxCmd::Send {
-                from: "Ava".into(),
+                from: from.into(),
                 to: "Dana".into(),
                 kind: kind.into(),
                 task: None,
                 body: "Can I touch core?\nDetails here.".into(),
             },
+            worker,
         )
+    }
+
+    #[test]
+    fn r16_8_a_worker_sends_and_reads_as_itself() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        add_worker(&e.ctx, "Dana");
+        let id = post(&e.ctx, msg("dana", MessageKind::Note, "for Dana")).unwrap();
+        let refused = |r: Result<()>| {
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("a worker sends and reads as itself"), "{err}");
+        };
+
+        refused(send_as(&e.ctx, "Dana", "note", Some("ava")));
+        refused(send_as(&e.ctx, "conductor", "note", Some("ava")));
+        refused(send_as(&e.ctx, "owner", "note", Some("ava")));
+        let list = |reader: &str| InboxCmd::List {
+            reader: reader.into(),
+            unread: false,
+        };
+        let read = |reader: &str| InboxCmd::Read {
+            id: id.clone(),
+            reader: reader.into(),
+        };
+        refused(run(&e.ctx, &list("dana"), Some("ava")));
+        refused(run(&e.ctx, &read("Dana"), Some("ava")));
+        assert_eq!(messages_for(&e.ctx, "dana", true).unwrap().len(), 1);
+        assert!(messages_for(&e.ctx, "ava", false).unwrap().is_empty());
+
+        send_as(&e.ctx, "Ava", "note", Some("ava")).unwrap();
+        run(&e.ctx, &list("ava"), Some("ava")).unwrap();
+        // The conductor, and a shell with no worker, keep what they do today.
+        send_as(&e.ctx, "conductor", "note", Some("conductor")).unwrap();
+        send_as(&e.ctx, "owner", "note", None).unwrap();
+        run(&e.ctx, &read("Dana"), Some("")).unwrap();
+        assert_eq!(messages_for(&e.ctx, "dana", true).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn r16_8_mark_read_refuses_a_reader_the_message_is_not_for() {
+        let e = env();
+        add_worker(&e.ctx, "Ava");
+        add_worker(&e.ctx, "Dana");
+        let to_dana = post(&e.ctx, msg("dana", MessageKind::Note, "x")).unwrap();
+        let to_all = post(&e.ctx, msg("all", MessageKind::Note, "x")).unwrap();
+        let to_owner = post(&e.ctx, msg("owner", MessageKind::OwnerOnly, "x")).unwrap();
+        let to_conductor = post(&e.ctx, msg("conductor", MessageKind::Note, "x")).unwrap();
+
+        for (id, reader) in [
+            (&to_dana, "ava"),
+            (&to_dana, "conductor"),
+            (&to_dana, "owner"),
+            (&to_owner, "ava"),
+            (&to_conductor, "ava"),
+            (&to_conductor, "owner"),
+        ] {
+            let err = mark_read(&e.ctx, id, reader).unwrap_err().to_string();
+            assert!(err.contains("not for"), "{reader} on {id}: {err}");
+        }
+        assert!(read_text(&e.ctx, &to_dana, "Ava").is_err());
+        let m: Message =
+            serde_json::from_str(&std::fs::read_to_string(e.ctx.inbox_dir().join(format!("{to_dana}.json"))).unwrap())
+                .unwrap();
+        assert!(m.read_by.is_empty(), "{:?}", m.read_by);
+
+        for (id, reader) in [
+            (&to_dana, "dana"),
+            (&to_all, "ava"),
+            (&to_all, "conductor"),
+            (&to_owner, "owner"),
+            (&to_owner, "conductor"),
+            (&to_conductor, "conductor"),
+        ] {
+            mark_read(&e.ctx, id, reader).unwrap_or_else(|err| panic!("{reader} on {id}: {err}"));
+        }
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub fn run(ctx: &Ctx, args: &InitArgs) -> Result<()> {
         println!("created  {}", show(p));
     }
     for p in &r.skipped {
-        println!("skipped  {} (exists)", show(p));
+        println!("kept     {} (exists)", show(p));
     }
     if r.detected.is_empty() {
         println!("detected nothing: edit crew/gate.toml, its setup step stays red until you do");
@@ -108,8 +108,9 @@ pub fn init(ctx: &Ctx, force: bool) -> Result<Report> {
     write_file(&mut r, &ctx.crew.join("topics.md"), &topics_draft(&ctx.root), false)?;
     let (detected, steps) = detect(&ctx.root)?;
     r.detected = detected;
+    // The owner's gate: like the memory files, never reset, not even with `--force`.
     let gate = toml::to_string_pretty(&GateConfig { steps })?;
-    write_file(&mut r, &ctx.gate_file(), &gate, force)?;
+    write_file(&mut r, &ctx.gate_file(), &gate, false)?;
     for (name, text) in HOME_FILES {
         write_file(&mut r, &ctx.config_home.join(name), text, false)?;
     }
@@ -351,11 +352,24 @@ mod tests {
         assert_ne!(fs::read_to_string(e.ctx.crew.join("protocol.md")).unwrap(), "edited\n");
         assert!(e.ctx.crew.join("settings.toml").exists());
         assert!(e.ctx.crew.join("topics.md").exists());
-        assert_eq!(steps(&e.ctx)[0].0, "fmt");
         assert_eq!(
             fs::read_to_string(e.ctx.config_home.join("owner.toml")).unwrap(),
             "language = \"bn\"\n"
         );
+    }
+
+    #[test]
+    fn r16_9_force_never_resets_the_owners_gate() {
+        let e = env();
+        init(&e.ctx, false).unwrap();
+        let mine = "[[step]]\nname = \"mine\"\nrun = \"make check\"\ntimeout_secs = 60\n";
+        fs::write(e.ctx.gate_file(), mine).unwrap();
+        fs::write(e.ctx.root.join("Cargo.toml"), "[package]\n").unwrap();
+        let r = init(&e.ctx, true).unwrap();
+        assert_eq!(fs::read_to_string(e.ctx.gate_file()).unwrap(), mine);
+        assert!(r.skipped.contains(&e.ctx.gate_file()));
+        assert!(!r.created.contains(&e.ctx.gate_file()));
+        assert_eq!(r.detected, vec!["cargo"]);
     }
 
     #[test]

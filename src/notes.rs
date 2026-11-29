@@ -554,12 +554,16 @@ fn add_lesson(ctx: &Ctx, text: &str, universal: bool) -> Result<PathBuf> {
     if text.trim().is_empty() {
         bail!("a lesson needs text");
     }
-    let path = if universal {
-        ctx.config_home.join("lessons.md")
+    // The universal file is shared by every project, so its lock sits beside it, not in one project's locks.
+    let (path, lock) = if universal {
+        (
+            ctx.config_home.join("lessons.md"),
+            ctx.config_home.join(".lessons.lock"),
+        )
     } else {
-        ctx.crew.join("lessons.md")
+        (ctx.crew.join("lessons.md"), ctx.locks_dir().join("lessons.lock"))
     };
-    store::with_lock(&ctx.locks_dir().join("lessons.lock"), || {
+    store::with_lock(&lock, || {
         let mut s = if path.exists() {
             fs::read_to_string(&path)?
         } else {
@@ -1027,6 +1031,16 @@ mod tests {
 
         assert!(confirm(&e.ctx, "D9").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn r16_10_the_universal_lessons_lock_lives_in_the_config_home() {
+        let e = env();
+        add_lesson(&e.ctx, "one question per message", true).unwrap();
+        assert!(e.ctx.config_home.join(".lessons.lock").is_file());
+        assert!(!e.ctx.locks_dir().join("lessons.lock").exists());
+        add_lesson(&e.ctx, "check the gate first", false).unwrap();
+        assert!(e.ctx.locks_dir().join("lessons.lock").is_file());
     }
 
     #[test]

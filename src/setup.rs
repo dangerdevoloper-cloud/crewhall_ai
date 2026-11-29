@@ -409,12 +409,18 @@ fn push_refusal(lines: &str, main: &str, merge: Option<&str>, remote: Option<&st
 
 const HOOK_MARK: &str = "# crewhall pre-push hook";
 
-/// Write the pre-push hook into the hooks folder git uses (`core.hooksPath`, else the common git dir's `hooks/`).
-/// A pre-push hook that is not Crewhall's is left alone; the message says how to chain it.
+/// Write the pre-push hook into the hooks folder git uses in the main checkout.
 pub fn install_pre_push(ctx: &Ctx) -> Result<String> {
+    install_pre_push_in(&ctx.root)
+}
+
+/// Write the pre-push hook into the hooks folder git uses in `checkout` (`core.hooksPath`, else the common git dir's
+/// `hooks/`); a relative `core.hooksPath` is a different folder in each worktree. A pre-push hook that is not
+/// Crewhall's is left alone; the message says how to chain it.
+pub fn install_pre_push_in(checkout: &Path) -> Result<String> {
     let exe = std::env::current_exe().context("finding the crewhall binary")?;
     let dir = git::run(
-        &ctx.root,
+        checkout,
         &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
     )?;
     let hook = PathBuf::from(dir).join("pre-push");

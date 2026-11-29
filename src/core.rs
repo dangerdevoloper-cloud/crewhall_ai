@@ -126,6 +126,11 @@ pub fn mark_read(ctx: &Ctx, id: &str, reader: &str) -> Result<Message> {
     }
     store::with_lock(&ctx.locks_dir().join("inbox.lock"), || {
         let mut m: Message = serde_json::from_str(&fs::read_to_string(&p)?)?;
+        // Only its addressee reads a message; anyone reads one to `all`; the conductor reads the owner's for them.
+        let for_reader = m.to == reader || m.to == "all" || (reader == "conductor" && m.to == "owner");
+        if !for_reader {
+            bail!("message {id} is not for {reader}");
+        }
         if !m.read_by.iter().any(|r| r == reader) {
             m.read_by.push(reader.to_string());
             store::write_json(&p, &m)?;
