@@ -556,7 +556,8 @@ fn pushes_main(rest: &[String]) -> bool {
         .any(|a| matches!(a.as_str(), "--all" | "--branches" | "--mirror"))
         || operands(rest, &with_value).iter().any(|op| {
             let dest = op.rsplit(':').next().unwrap_or(op).trim_start_matches('+');
-            matches!(dest.strip_prefix("refs/heads/").unwrap_or(dest), "main" | "master")
+            let dest = dest.strip_prefix("refs/").unwrap_or(dest);
+            matches!(dest.strip_prefix("heads/").unwrap_or(dest), "main" | "master")
         })
 }
 
@@ -1803,6 +1804,8 @@ mod tests {
                 "git push origin feat/x:master",
                 "git push origin refs/heads/main",
                 "git push origin HEAD:refs/heads/main",
+                "git push origin HEAD:heads/main",
+                "git push origin heads/master",
                 "git push origin +feat/x:main",
                 "git push --all origin",
                 "git push --branches origin",
