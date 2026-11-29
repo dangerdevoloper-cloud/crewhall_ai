@@ -104,14 +104,16 @@ The files stay plain markdown, so Obsidian opens them too.
 
 ## Telegram
 
-1. Put `token` and `chat_id` in `~/.config/crewhall/telegram.toml` and `chmod 600` it. Run `crewhall telegram run`
-   without a `chat_id` and send the bot `/start`; it prints your chat id.
-2. Set `telegram = true` in `crew/settings.toml`.
-3. Run `crewhall telegram run`.
+1. Make a bot with `@BotFather`, put `token = "…"` in `~/.config/crewhall/telegram.toml` and `chmod 600` it.
+2. Run `crewhall telegram run` and send the bot `/start` in a private chat. It saves your chat and user id in that
+   file and stops.
+3. Set `telegram = true` in `crew/settings.toml`, check with `crewhall telegram test`, then run
+   `crewhall telegram run` again and keep it running.
 
-The bot answers only your chat. Commands: `/status`, `/summary`, `/waiting` (with buttons), `/mode`, and `/task …`.
-Any plain text you send also goes to the conductor as a new task. Messages carry names, task ids and states, never
-code or secrets.
+The bot answers only your private chat, and only you as the sender. Typing "/" lists its commands: `/status`,
+`/summary`, `/waiting` (with buttons), `/mode`, and `/task …`. Any plain text you send also goes to the conductor
+as a new task. Messages carry names, task ids and states, never code or secrets. One bot runs per token; a second
+`telegram run` says where the first one is running.
 
 ## Specialists
 
