@@ -17,7 +17,8 @@
 //!   inbox/<id>.json        one message per file
 //!   settings.toml          mode, budget, language, schedules (D2, D14)
 //!   .run/                  runtime, git-ignored: state/<worker>.json, claims.json, locks/, gates/,
-//!                          usage/<date>.json, frozen.json, sessions.json
+//!                          usage/<date>.json, frozen.json, sessions.json, grants.json, conductor.json,
+//!                          state/_founder.json, state/_wait.json (names with `_` are never a worker id)
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -239,8 +240,10 @@ pub enum Mode {
     /// The owner decides (the default: safe by default).
     #[default]
     Ask,
-    /// The conductor decides and logs each decision; the owner-only list stays the owner's.
-    Auto,
+    /// Founder mode (D28): the conductor acts for the owner and logs each decision; the owner-only list stays the
+    /// owner's. Old settings files say "auto".
+    #[serde(alias = "auto")]
+    Founder,
 }
 
 /// `crew/settings.toml`. Every field has a default, so an empty file is valid.
@@ -338,4 +341,44 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
     pub started: String,
+}
+
+/// `.run/conductor.json`: the conductor's live session, written by every conductor hook event that names a
+/// transcript. A contract: the console's conductor feed reads it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConductorSession {
+    pub session_id: Option<String>,
+    pub transcript: String,
+    pub updated: String,
+}
+
+/// What a one-time grant covers (D28). Only the owner makes one.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantKind {
+    Deploy,
+    Restart,
+}
+
+/// `.run/grants.json`: one-time grants. The next matching command before `expires` uses one up.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Grants {
+    #[serde(default)]
+    pub grants: Vec<Grant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Grant {
+    pub kind: GrantKind,
+    pub granted: String,
+    pub expires: String,
+}
+
+/// `.run/state/_founder.json`: when founder mode was last switched on, and whether the conductor has been told the
+/// owner is back since.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FounderSince {
+    pub since: String,
+    #[serde(default)]
+    pub back_told: bool,
 }

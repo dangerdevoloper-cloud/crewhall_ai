@@ -13,7 +13,11 @@ use crate::ctx::{Ctx, now};
 use crate::model::Mode;
 use crate::{git, report, store};
 
-// ---------- mode (D2) ----------
+// ---------- mode (D2, D28) ----------
+
+/// What founder mode does and never does, in every text that names it.
+pub const FOUNDER: &str = "The conductor acts for the owner: answers workers, allows, reviews, gates, merges and \
+                           pushes; never deletes, rewrites history, touches credentials, deploys or restarts";
 
 pub fn mode(ctx: &Ctx, value: Option<&str>) -> Result<()> {
     let m = match value {
@@ -27,9 +31,7 @@ pub fn mode(ctx: &Ctx, value: Option<&str>) -> Result<()> {
 fn mode_line(m: Mode) -> String {
     match m {
         Mode::Ask => "mode: ask. Permissions, hand-over reviews, gates and merges come to you, the owner.".into(),
-        Mode::Auto => "mode: auto. The conductor decides permissions, reviews, gates and merges and logs each one; \
-                       the owner-only list stays yours."
-            .into(),
+        Mode::Founder => format!("mode: founder. {FOUNDER}."),
     }
 }
 
@@ -492,9 +494,16 @@ mod tests {
     fn mode_prints_and_sets() {
         let e = env();
         assert!(mode_line(report::load_settings(&e.ctx).unwrap().mode).starts_with("mode: ask"));
+        mode(&e.ctx, Some("founder")).unwrap();
+        assert_eq!(report::load_settings(&e.ctx).unwrap().mode, Mode::Founder);
+        mode(&e.ctx, Some("ask")).unwrap();
         mode(&e.ctx, Some("auto")).unwrap();
-        assert_eq!(report::load_settings(&e.ctx).unwrap().mode, Mode::Auto);
-        assert!(mode_line(Mode::Auto).starts_with("mode: auto"));
+        assert_eq!(report::load_settings(&e.ctx).unwrap().mode, Mode::Founder);
+        assert_eq!(
+            mode_line(Mode::Founder),
+            "mode: founder. The conductor acts for the owner: answers workers, allows, reviews, gates, merges and \
+             pushes; never deletes, rewrites history, touches credentials, deploys or restarts."
+        );
         mode(&e.ctx, None).unwrap();
         assert!(mode(&e.ctx, Some("maybe")).is_err());
     }

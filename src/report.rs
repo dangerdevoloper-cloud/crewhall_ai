@@ -6,7 +6,9 @@ use serde::Serialize;
 
 use crate::core;
 use crate::ctx::Ctx;
-use crate::model::{Frozen, GateResult, MessageKind, RunState, Sessions, Settings, TaskState, Usage, WorkerUsage};
+use crate::model::{
+    FounderSince, Frozen, GateResult, MessageKind, Mode, RunState, Sessions, Settings, TaskState, Usage, WorkerUsage,
+};
 use crate::store;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -99,19 +101,46 @@ pub fn save_settings(ctx: &Ctx, s: &Settings) -> Result<()> {
     store::write_toml(&ctx.crew.join("settings.toml"), s)
 }
 
-/// Set who decides (D2). Accepts "ask" or "auto".
-pub fn set_mode(ctx: &Ctx, value: &str) -> Result<crate::model::Mode> {
+/// Set who decides (D2, D28). Accepts "ask", or "founder" and its old name "auto". Switching founder mode on records
+/// when, for the conductor's "the owner is back" line; ask mode clears the record.
+pub fn set_mode(ctx: &Ctx, value: &str) -> Result<Mode> {
     let mode = match value.trim().to_lowercase().as_str() {
-        "ask" | "ask me" => crate::model::Mode::Ask,
-        "auto" | "conductor" | "conductor decides" => crate::model::Mode::Auto,
-        other => anyhow::bail!("mode must be ask or auto, not {other:?}"),
+        "ask" | "ask me" => Mode::Ask,
+        "founder" | "founder mode" | "auto" | "conductor" | "conductor decides" => Mode::Founder,
+        other => anyhow::bail!("mode must be ask or founder, not {other:?}"),
     };
     store::with_lock(&ctx.locks_dir().join("settings.lock"), || {
         let mut s = load_settings(ctx)?;
         s.mode = mode;
-        save_settings(ctx, &s)
+        save_settings(ctx, &s)?;
+        let since = (mode == Mode::Founder).then(|| FounderSince {
+            since: crate::ctx::now(),
+            back_told: false,
+        });
+        store::write_json(&founder_file(ctx), &since)
     })?;
     Ok(mode)
+}
+
+fn founder_file(ctx: &Ctx) -> std::path::PathBuf {
+    ctx.state_dir().join("_founder.json")
+}
+
+/// When founder mode was last switched on; none in ask mode, or when it was set before R18a.
+pub fn founder_since(ctx: &Ctx) -> Result<Option<FounderSince>> {
+    store::read_json(&founder_file(ctx))
+}
+
+/// The time founder mode began, the first time this is asked since it began; none after that.
+pub fn tell_back_once(ctx: &Ctx) -> Result<Option<String>> {
+    store::with_lock(&ctx.locks_dir().join("settings.lock"), || {
+        let Some(mut f) = founder_since(ctx)?.filter(|f| !f.back_told) else {
+            return Ok(None);
+        };
+        f.back_told = true;
+        store::write_json(&founder_file(ctx), &Some(&f))?;
+        Ok(Some(f.since))
+    })
 }
 
 /// The owner settles an owner-only request (D3): `done` means the owner did it by hand. The request is marked read
@@ -325,9 +354,34 @@ mod tests {
     #[test]
     fn mode_is_saved() {
         let e = env();
-        assert_eq!(set_mode(&e.ctx, "auto").unwrap(), crate::model::Mode::Auto);
-        assert_eq!(load_settings(&e.ctx).unwrap().mode, crate::model::Mode::Auto);
+        assert_eq!(set_mode(&e.ctx, "founder").unwrap(), crate::model::Mode::Founder);
+        assert_eq!(load_settings(&e.ctx).unwrap().mode, crate::model::Mode::Founder);
         assert!(set_mode(&e.ctx, "maybe").is_err());
+    }
+
+    // R18a item 1: "auto" is the old name of founder mode, on the command line and in settings.toml.
+    #[test]
+    fn r18a_auto_is_an_alias_of_founder() {
+        let e = env();
+        assert_eq!(set_mode(&e.ctx, "auto").unwrap(), crate::model::Mode::Founder);
+        let text = std::fs::read_to_string(e.ctx.crew.join("settings.toml")).unwrap();
+        assert!(text.contains("mode = \"founder\""), "{text}");
+        std::fs::write(e.ctx.crew.join("settings.toml"), "mode = \"auto\"\n").unwrap();
+        assert_eq!(load_settings(&e.ctx).unwrap().mode, crate::model::Mode::Founder);
+        let err = set_mode(&e.ctx, "maybe").unwrap_err().to_string();
+        assert!(err.contains("ask or founder"), "{err}");
+    }
+
+    // R18a item 5: switching founder mode on records when; ask mode clears it.
+    #[test]
+    fn r18a_founder_mode_records_when_it_began() {
+        let e = env();
+        assert_eq!(founder_since(&e.ctx).unwrap(), None);
+        set_mode(&e.ctx, "founder").unwrap();
+        let f = founder_since(&e.ctx).unwrap().unwrap();
+        assert!(f.since.starts_with("20") && !f.back_told, "{f:?}");
+        set_mode(&e.ctx, "ask").unwrap();
+        assert_eq!(founder_since(&e.ctx).unwrap(), None);
     }
 
     fn task(id: &str, worker: &str, state: TaskState, created: &str) -> crate::model::Task {

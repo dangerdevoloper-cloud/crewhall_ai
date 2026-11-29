@@ -11,14 +11,14 @@ use crate::claims::{self, CONDUCTOR};
 use crate::cli::HookArgs;
 use crate::ctx::Ctx;
 use crate::guard::OwnerOnly;
-use crate::model::{Message, MessageKind, Mode, RunState, Task, TaskState};
+use crate::model::{ConductorSession, Message, MessageKind, Mode, RunState, Task, TaskState};
 use crate::{core, guard, guards, report, store};
 
 /// What PreCompact prints: the summary keeps the project and drops the rest (D5).
 const PRE_COMPACT: &str = "When summarising, keep: task ids and states, decisions and their ids, files changed, open \
                            questions and the next step. Drop talk that is not about this project; it is not in crew/ \
                            and need not be kept.\n";
-/// What PermissionRequest prints in "conductor decides" mode (phase 0, 1.6).
+/// What PermissionRequest prints in founder mode (phase 0, 1.6; D28).
 const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
 /// How much of the universal lessons a starting conductor reads.
 const LESSON_CHARS: usize = 2000;
@@ -31,6 +31,9 @@ const UNREAD_LINES: usize = 10;
 const COMMAND_CHARS: usize = 200;
 /// What the first session in a repository without a crew reads (R17b).
 const HINT: &str = "Crewhall is installed. Type /crewhall:start <what you want built> to run this project with a crew.";
+/// Why the conductor may not stop in founder mode while work is open (D28).
+const KEEP_GOING: &str = "Founder mode: work is open. Run crewhall wait and handle what it returns; decide as the owner \
+                          would and log it; do not ask the owner.";
 
 /// The fields Crewhall reads from a hook event; unknown fields are ignored.
 #[derive(Debug, Default, Deserialize)]
@@ -49,6 +52,9 @@ pub struct HookInput {
     pub transcript_path: Option<String>,
     #[serde(default)]
     pub notification_type: Option<String>,
+    /// What the owner typed (UserPromptSubmit).
+    #[serde(default)]
+    pub prompt: Option<String>,
 }
 
 /// What the hook prints and the exit code it returns.
@@ -178,17 +184,32 @@ fn decide_at(input: &HookInput, worker: &str, ctx: Option<&Ctx>, at: DateTime<Lo
         return Outcome::default();
     };
     let mut out = Outcome::default();
+    if worker == CONDUCTOR {
+        record_conductor(ctx, input, &mut out);
+    }
     let state = match input.hook_event_name.as_str() {
-        "PreToolUse" => return pre_tool_use(input, worker, ctx, at),
+        "PreToolUse" => {
+            let mut tool = pre_tool_use(input, worker, ctx, at);
+            tool.stderr.insert_str(0, &out.stderr);
+            return tool;
+        }
         "UserPromptSubmit" => {
             if over_budget(input, worker, ctx, at, &mut out) {
                 return out;
+            }
+            if worker == CONDUCTOR {
+                out.stdout = owner_back(ctx, input, &mut out);
             }
             RunState::Busy
         }
         "Stop" => {
             stop(input, worker, ctx, at, &mut out);
-            RunState::Idle
+            if worker == CONDUCTOR && keep_going(ctx, &mut out) {
+                out.stdout = format!("{}\n", serde_json::json!({"decision": "block", "reason": KEEP_GOING}));
+                RunState::Busy
+            } else {
+                RunState::Idle
+            }
         }
         "SessionStart" => {
             // The same memory on startup, resume and after compaction (D5).
@@ -205,7 +226,7 @@ fn decide_at(input: &HookInput, worker: &str, ctx: Option<&Ctx>, at: DateTime<Lo
                 Mode::Ask
             });
             // Owner-only requests never get here: PreToolUse blocked them (D2, D3).
-            if mode == Mode::Auto {
+            if mode == Mode::Founder {
                 out.stdout = format!("{ALLOW}\n");
                 return out;
             }
@@ -227,18 +248,37 @@ fn pre_tool_use(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>)
     if over_budget(input, worker, ctx, at, &mut out) {
         return out;
     }
-    if let Some((kind, what)) = owner_only(input, ctx) {
+    let tool = input.tool_name.as_deref().unwrap_or("");
+    let field = |k: &str| input.tool_input.get(k).and_then(|v| v.as_str());
+    if grants_itself(tool, &field) {
+        return block(
+            out,
+            "Crewhall: only the owner grants a one-time deploy or restart (`! crewhall grant deploy|restart` at the \
+             prompt, a terminal or Telegram). Carry on without it."
+                .into(),
+        );
+    }
+    if let Some((kind, what)) = owner_only(input, ctx)
+        && !granted(input, ctx, worker, kind, &what, at, &mut out)
+    {
         tell_owner(ctx, worker, &what, kind, at, &mut out);
+        let grant = kind
+            .grant_kind()
+            .map(|g| {
+                format!(
+                    " The owner can allow one with `crewhall grant {}`.",
+                    guard::kind_name(g)
+                )
+            })
+            .unwrap_or_default();
         return block(
             out,
             format!(
-                "Crewhall: {} is owner-only (D3). The owner has it as an item; carry on without it.",
+                "Crewhall: {} is owner-only (D3). The owner has it as an item; carry on without it.{grant}",
                 kind.describe()
             ),
         );
     }
-    let tool = input.tool_name.as_deref().unwrap_or("");
-    let field = |k: &str| input.tool_input.get(k).and_then(|v| v.as_str());
     if let Some(what) = writes_git_internals(tool, &field) {
         let kind = OwnerOnly::BranchOrHistory;
         tell_owner(ctx, worker, &what, kind, at, &mut out);
@@ -304,6 +344,71 @@ fn writes_git_internals<'a>(tool: &str, field: &impl Fn(&str) -> Option<&'a str>
     }
 }
 
+/// An agent granting itself a deploy or restart (D28): `crewhall grant`, or a write to the grants file. Only the owner
+/// grants, with `!` at the prompt, in a terminal or from Telegram, none of which runs this hook.
+fn grants_itself<'a>(tool: &str, field: &impl Fn(&str) -> Option<&'a str>) -> bool {
+    let grants_file = |p: &str| p.replace('\\', "/").ends_with(".run/grants.json");
+    match tool {
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => field("file_path")
+            .or_else(|| field("notebook_path"))
+            .is_some_and(grants_file),
+        "Bash" => field("command").is_some_and(|c| {
+            let words = shell_words(c);
+            c.contains("grants.json")
+                || words.iter().enumerate().any(|(i, w)| {
+                    is_crewhall(w) && words[i + 1..].iter().find(|a| !a.starts_with('-')) == Some(&"grant")
+                })
+        }),
+        _ => false,
+    }
+}
+
+/// A deploy or restart the owner granted once (D28): the grant is used up, the owner told, and the call goes on
+/// through the other checks. Only a shell command whose every other part is allowed uses it.
+fn granted(
+    input: &HookInput,
+    ctx: &Ctx,
+    worker: &str,
+    kind: OwnerOnly,
+    what: &str,
+    at: DateTime<Local>,
+    out: &mut Outcome,
+) -> bool {
+    let Some(g) = kind.grant_kind() else {
+        return false;
+    };
+    let command = input.tool_input.get("command").and_then(|v| v.as_str());
+    let Some(c) = command.filter(|_| input.tool_name.as_deref() == Some("Bash")) else {
+        return false;
+    };
+    if guard::classify_command_except(c, &cwd(ctx, input), kind).is_some() {
+        return false;
+    }
+    match guard::use_grant(ctx, g, at) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            warn(out, format!("cannot read the grants: {e:#}"));
+            return false;
+        }
+    }
+    let task = open_task(ctx, worker, out).map(|t| t.id);
+    let body = format!("{worker} used your one-time {} grant: {what}", guard::kind_name(g));
+    send(ctx, message(worker, "owner", MessageKind::Note, task, body, at), out);
+    true
+}
+
+/// A command line cut into words at blanks, separators and quotes; enough to find a crewhall call in it.
+fn shell_words(cmd: &str) -> Vec<&str> {
+    cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"'))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn is_crewhall(word: &str) -> bool {
+    word == "crewhall" || word.ends_with("/crewhall")
+}
+
 /// A worker's shell running one of the conductor's crewhall commands, or changing who it is (D2). The binary refuses
 /// these too, but a worker could clear `CREWHALL_WORKER` first; the hook knows who it is regardless.
 fn conductor_command(cmd: &str) -> Option<String> {
@@ -325,6 +430,7 @@ fn conductor_command(cmd: &str) -> Option<String> {
         "telegram",
         "notepad",
         "init",
+        "wait",
     ];
     if cmd.contains("CREWHALL_WORKER") {
         return Some("a worker cannot change or clear CREWHALL_WORKER".into());
@@ -333,12 +439,9 @@ fn conductor_command(cmd: &str) -> Option<String> {
     if cmd.to_ascii_lowercase().contains("x-crewhall") {
         return Some("the console's write API is the owner's and the conductor's".into());
     }
-    let words: Vec<&str> = cmd
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"'))
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words = shell_words(cmd);
     for (i, w) in words.iter().enumerate() {
-        if *w == "crewhall" || w.ends_with("/crewhall") {
+        if is_crewhall(w) {
             let sub = words[i + 1..].iter().find(|a| !a.starts_with('-'));
             match sub {
                 Some(s) if CONDUCTOR_ONLY.contains(s) => return Some(format!("`crewhall {s}` is the conductor's")),
@@ -458,6 +561,94 @@ fn stop(input: &HookInput, worker: &str, ctx: &Ctx, at: DateTime<Local>, out: &m
         let task = open_task(ctx, worker, out).map(|t| t.id);
         send(ctx, message(worker, CONDUCTOR, MessageKind::Alert, task, body, at), out);
     }
+}
+
+/// `.run/conductor.json`, from every conductor event that names its transcript: where the console reads the
+/// conductor's conversation (a contract).
+fn record_conductor(ctx: &Ctx, input: &HookInput, out: &mut Outcome) {
+    let Some(transcript) = input.transcript_path.as_deref().filter(|t| !t.is_empty()) else {
+        return;
+    };
+    let session = ConductorSession {
+        session_id: input.session_id.clone(),
+        transcript: transcript.to_string(),
+        updated: crate::ctx::now(),
+    };
+    if let Err(e) = store::write_json(&ctx.run_dir().join("conductor.json"), &session) {
+        warn(out, format!("cannot write conductor.json: {e:#}"));
+    }
+}
+
+fn founder_mode(ctx: &Ctx, out: &mut Outcome) -> bool {
+    match report::load_settings(ctx) {
+        Ok(s) => s.mode == Mode::Founder,
+        Err(e) => {
+            warn(out, format!("cannot read the mode: {e:#}"));
+            false
+        }
+    }
+}
+
+/// The owner's first prompt to the conductor after founder mode began: one line asking for the account of what was
+/// decided meanwhile. The timed tick is not the owner.
+fn owner_back(ctx: &Ctx, input: &HookInput, out: &mut Outcome) -> String {
+    let prompt = input.prompt.as_deref().unwrap_or("").trim_start();
+    if prompt.starts_with("/crewhall:tick") || !founder_mode(ctx, out) {
+        return String::new();
+    }
+    match report::tell_back_once(ctx) {
+        Ok(Some(since)) => {
+            let since = DateTime::parse_from_rfc3339(&since)
+                .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or(since);
+            format!(
+                "Crewhall: The owner is back. Show what you decided in founder mode since {since} (the rows in \
+                 crew/decisions.md by \"conductor (founder mode)\" since then) and ask once whether to return to ask \
+                 mode.\n"
+            )
+        }
+        Ok(None) => String::new(),
+        Err(e) => {
+            warn(out, format!("cannot read when founder mode began: {e:#}"));
+            String::new()
+        }
+    }
+}
+
+/// In founder mode the conductor keeps going while any task is open or a worker waits, until three blocks in a row
+/// bring nothing new (D28).
+fn keep_going(ctx: &Ctx, out: &mut Outcome) -> bool {
+    if !founder_mode(ctx, out) {
+        return false;
+    }
+    let open = match open_work(ctx) {
+        Ok(o) => o,
+        Err(e) => {
+            warn(out, format!("cannot read the open work: {e:#}"));
+            return false;
+        }
+    };
+    open && crate::wait::note_stop_block(ctx).unwrap_or_else(|e| {
+        warn(out, format!("cannot count the stop blocks: {e:#}"));
+        false
+    })
+}
+
+/// A task not yet merged (running, handed over, sent back or waiting for the gate), or a worker waiting.
+fn open_work(ctx: &Ctx) -> Result<bool> {
+    if core::load_tasks(ctx)?
+        .tasks
+        .iter()
+        .any(|t| t.state != TaskState::Merged)
+    {
+        return Ok(true);
+    }
+    for w in core::load_crew(ctx)?.workers {
+        if core::read_state(ctx, &w.id)?.is_some_and(|s| s.state == RunState::Waiting) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The files a worker's shell command writes, as absolute paths inside this repository's worktrees.
@@ -628,14 +819,14 @@ fn memory(ctx: &Ctx, worker: &str, out: &mut Outcome) -> String {
     );
     if worker == CONDUCTOR {
         let mode = match report::load_settings(ctx).map(|s| s.mode) {
-            Ok(Mode::Auto) => {
-                "auto (you decide permissions, hand-over reviews, gates and merges and log each one; \
-                               owner-only requests stay the owner's)"
-            }
-            Ok(Mode::Ask) => "ask (the owner decides permissions, hand-over reviews, gates and merges)",
+            Ok(Mode::Founder) => format!(
+                "founder ({}; log each decision, never ask the owner, run `crewhall wait` after each step)",
+                crate::setup::FOUNDER
+            ),
+            Ok(Mode::Ask) => "ask (the owner decides permissions, hand-over reviews, gates and merges)".into(),
             Err(e) => {
                 warn(out, format!("cannot read the mode: {e:#}"));
-                "unknown (crew/settings.toml cannot be read)"
+                "unknown (crew/settings.toml cannot be read)".into()
             }
         };
         let now = std::fs::read_to_string(ctx.crew.join("now.md"))
@@ -1464,5 +1655,254 @@ mod tests {
             assert_eq!(outside_crew(&i, r.path(), &home), Outcome::default(), "{event}");
         }
         assert!(!home.join("hinted.txt").exists());
+    }
+
+    // ---------- R18a ----------
+
+    fn open_task_for(ctx: &Ctx, id: &str, worker: &str) {
+        crate::core::update_tasks(ctx, |t| {
+            t.tasks.push(crate::model::Task {
+                id: id.into(),
+                title: "x".into(),
+                worker: worker.into(),
+                branch: format!("feat/{}-x", id.to_lowercase()),
+                worktree: "/tmp/x".into(),
+                brief: "crew/briefs/x.md".into(),
+                state: crate::model::TaskState::Running,
+                sha: None,
+                created: crate::ctx::now(),
+                updated: crate::ctx::now(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r18a_a_grant_lets_one_deploy_through_then_the_block_is_back() {
+        let e = env();
+        let ctx = &e.ctx;
+        let deploy = bash(ctx, "vercel --prod");
+        let out = decide_at(&deploy, "ava", Some(ctx), at(29, 10, 0));
+        assert_eq!(out.code, 2);
+        assert!(
+            out.stderr.contains("deploying or pushing to a server") && out.stderr.contains("crewhall grant deploy"),
+            "{}",
+            out.stderr
+        );
+        crate::guard::grant(ctx, "deploy", 120, at(29, 10, 0)).unwrap();
+        let live = |t| crate::guard::active_grants(ctx, t).unwrap().len();
+
+        // Another kind on the same line, or a restart, never uses the deploy grant.
+        for cmd in [
+            "vercel --prod && rm -rf x",
+            "sh -c 'vercel --prod; rm -rf x'",
+            "systemctl restart nginx",
+        ] {
+            assert_eq!(
+                decide_at(&bash(ctx, cmd), "ava", Some(ctx), at(29, 10, 1)).code,
+                2,
+                "{cmd}"
+            );
+        }
+        assert_eq!(live(at(29, 10, 1)), 1);
+
+        let out = decide_at(&deploy, "ava", Some(ctx), at(29, 10, 2));
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(read_state(ctx, "ava").unwrap().unwrap().state, RunState::Busy);
+        assert_eq!(live(at(29, 10, 2)), 0);
+        let notes = sent(ctx, "owner", MessageKind::Note);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].body.contains("one-time deploy grant") && notes[0].body.contains("vercel --prod"),
+            "{}",
+            notes[0].body
+        );
+
+        assert_eq!(decide_at(&deploy, "ava", Some(ctx), at(29, 10, 3)).code, 2, "used up");
+    }
+
+    #[test]
+    fn r18a_no_agent_shell_can_grant_itself() {
+        let e = env();
+        let ctx = &e.ctx;
+        for who in ["conductor", "ava"] {
+            for cmd in [
+                "crewhall grant deploy",
+                "./target/debug/crewhall grant restart --minutes 5",
+                "cd x && crewhall grant deploy",
+                "sh -c 'crewhall grant deploy'",
+                "echo '{}' > crew/.run/grants.json",
+            ] {
+                let out = decide(&bash(ctx, cmd), who, Some(ctx));
+                assert_eq!(out.code, 2, "{who}: {cmd}");
+                assert!(out.stderr.contains("only the owner grants"), "{}", out.stderr);
+            }
+            let w = input("PreToolUse", Some("Write"), file(ctx, "crew/.run/grants.json"), ctx);
+            assert_eq!(decide(&w, who, Some(ctx)).code, 2, "{who}");
+            for cmd in ["crewhall grants", "crewhall status --json"] {
+                assert_eq!(decide(&bash(ctx, cmd), who, Some(ctx)).code, 0, "{who}: {cmd}");
+            }
+        }
+        assert!(crate::guard::active_grants(ctx, Local::now()).unwrap().is_empty());
+    }
+
+    fn stop_out(ctx: &Ctx, who: &str) -> String {
+        decide(&input("Stop", None, serde_json::Value::Null, ctx), who, Some(ctx)).stdout
+    }
+
+    #[test]
+    fn r18a_in_founder_mode_the_conductor_does_not_stop_while_work_is_open() {
+        let e = env();
+        let ctx = &e.ctx;
+        report::set_mode(ctx, "founder").unwrap();
+        assert_eq!(stop_out(ctx, "conductor"), "", "no open work");
+        open_task_for(ctx, "R1", "ava");
+        let json: serde_json::Value = serde_json::from_str(&stop_out(ctx, "conductor")).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"decision": "block", "reason": "Founder mode: work is open. Run crewhall wait and \
+                handle what it returns; decide as the owner would and log it; do not ask the owner."})
+        );
+        assert_eq!(stop_out(ctx, "ava"), "", "a worker's stop never blocks");
+        report::set_mode(ctx, "ask").unwrap();
+        assert_eq!(stop_out(ctx, "conductor"), "", "ask mode never blocks a stop");
+    }
+
+    #[test]
+    fn r18a_a_waiting_worker_keeps_the_conductor_going() {
+        let e = env();
+        let ctx = &e.ctx;
+        crate::core::testing::add_worker(ctx, "Ava");
+        report::set_mode(ctx, "founder").unwrap();
+        crate::core::write_state(ctx, "ava", RunState::Idle, "Stop", None).unwrap();
+        assert_eq!(stop_out(ctx, "conductor"), "");
+        crate::core::write_state(ctx, "ava", RunState::Waiting, "Notification", None).unwrap();
+        assert!(stop_out(ctx, "conductor").contains("\"block\""));
+    }
+
+    #[test]
+    fn r18a_the_stop_block_gives_way_after_three_quiet_rounds_and_an_event_resets_it() {
+        let e = env();
+        let ctx = &e.ctx;
+        report::set_mode(ctx, "founder").unwrap();
+        open_task_for(ctx, "R1", "ava");
+        let quick = std::time::Duration::from_millis(30);
+        let poll = std::time::Duration::from_millis(10);
+        // The first wait reports what is already there (nothing here), so the rounds below are quiet.
+        assert!(crate::wait::wait_for(ctx, quick, poll).unwrap().is_empty());
+        for round in 1..=3 {
+            assert!(stop_out(ctx, "conductor").contains("block"), "round {round}");
+            assert!(crate::wait::wait_for(ctx, quick, poll).unwrap().is_empty());
+        }
+        assert_eq!(stop_out(ctx, "conductor"), "", "the fourth stop goes through");
+        assert!(stop_out(ctx, "conductor").contains("block"), "the count starts again");
+
+        stop_out(ctx, "conductor");
+        post(
+            ctx,
+            Message {
+                id: String::new(),
+                from: "ava".into(),
+                to: "conductor".into(),
+                kind: MessageKind::Question,
+                task: Some("R1".into()),
+                body: "which file?".into(),
+                handover: None,
+                created: String::new(),
+                read_by: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(crate::wait::wait_for(ctx, quick, poll).unwrap().len(), 1);
+        for round in 1..=3 {
+            assert!(
+                stop_out(ctx, "conductor").contains("block"),
+                "after the event, round {round}"
+            );
+        }
+        assert_eq!(stop_out(ctx, "conductor"), "");
+    }
+
+    fn prompt(ctx: &Ctx, text: &str) -> HookInput {
+        HookInput {
+            prompt: Some(text.into()),
+            ..input("UserPromptSubmit", None, serde_json::Value::Null, ctx)
+        }
+    }
+
+    #[test]
+    fn r18a_the_owner_back_from_away_is_told_once() {
+        let e = env();
+        let ctx = &e.ctx;
+        assert_eq!(
+            decide(&prompt(ctx, "hi"), "conductor", Some(ctx)).stdout,
+            "",
+            "ask mode"
+        );
+        report::set_mode(ctx, "founder").unwrap();
+        assert_eq!(decide(&prompt(ctx, "hi"), "ava", Some(ctx)).stdout, "", "a worker");
+        assert_eq!(
+            decide(&prompt(ctx, "/crewhall:tick"), "conductor", Some(ctx)).stdout,
+            "",
+            "the timed tick is not the owner"
+        );
+        let first = decide(&prompt(ctx, "ami fire eshechi"), "conductor", Some(ctx)).stdout;
+        assert!(
+            first.starts_with("Crewhall: The owner is back. Show what you decided in founder mode since 20")
+                && first.contains("and ask once whether to return to ask mode."),
+            "{first}"
+        );
+        assert_eq!(first.lines().count(), 1);
+        assert_eq!(decide(&prompt(ctx, "ok"), "conductor", Some(ctx)).stdout, "");
+        // Switching founder mode on again starts a new away.
+        report::set_mode(ctx, "founder").unwrap();
+        assert!(
+            decide(&prompt(ctx, "back"), "conductor", Some(ctx))
+                .stdout
+                .contains("owner is back")
+        );
+    }
+
+    #[test]
+    fn r18a_every_conductor_event_with_a_transcript_writes_conductor_json() {
+        let e = env();
+        let ctx = &e.ctx;
+        let path = ctx.run_dir().join("conductor.json");
+        let ls = || serde_json::json!({"command": "ls"});
+        let with_transcript = |event: &str| HookInput {
+            transcript_path: Some("/home/x/.claude/projects/p/s1.jsonl".into()),
+            ..input(event, Some("Bash"), ls(), ctx)
+        };
+        decide(&with_transcript("PreToolUse"), "ava", Some(ctx));
+        assert!(!path.exists(), "a worker's event is not the conductor's");
+        decide(&input("PreToolUse", Some("Bash"), ls(), ctx), "conductor", Some(ctx));
+        assert!(!path.exists(), "no transcript, nothing to write");
+        for event in ["PreToolUse", "PreCompact", "UserPromptSubmit"] {
+            std::fs::remove_file(&path).ok();
+            decide(&with_transcript(event), "conductor", Some(ctx));
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(v["session_id"], "s1", "{event}");
+            assert_eq!(v["transcript"], "/home/x/.claude/projects/p/s1.jsonl");
+            assert!(v["updated"].as_str().unwrap().starts_with("20"));
+            assert_eq!(v.as_object().unwrap().len(), 3, "{v}");
+        }
+    }
+
+    #[test]
+    fn r18a_founder_mode_allows_permissions_and_names_itself_at_start() {
+        let e = env();
+        let ctx = &e.ctx;
+        report::set_mode(ctx, "founder").unwrap();
+        let req = input(
+            "PermissionRequest",
+            Some("Bash"),
+            serde_json::json!({"command": "ls"}),
+            ctx,
+        );
+        assert!(decide(&req, "ava", Some(ctx)).stdout.contains("\"allow\""));
+        let start = input("SessionStart", None, serde_json::Value::Null, ctx);
+        let c = decide(&start, "conductor", Some(ctx)).stdout;
+        assert!(c.contains("Mode: founder") && c.contains(crate::setup::FOUNDER), "{c}");
     }
 }

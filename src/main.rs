@@ -24,6 +24,7 @@ mod status;
 mod store;
 mod tasks;
 mod telegram;
+mod wait;
 mod web;
 
 use clap::Parser;
@@ -54,6 +55,8 @@ fn conductor_only(cmd: &Cmd) -> Option<&'static str> {
         Cmd::MainCheck => "main-check",
         Cmd::Unfreeze => "unfreeze",
         Cmd::Mode { value: Some(_) } => "mode",
+        Cmd::Wait { .. } => "wait",
+        Cmd::Grant { .. } => "grant",
         Cmd::Allow { .. } => "allow",
         Cmd::Deny { .. } => "deny",
         Cmd::Say { .. } => "say",
@@ -109,7 +112,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::Claim(c) => claims::claim(&ctx, &c)?,
         Cmd::Release(c) => claims::release(&ctx, &c)?,
         Cmd::Claims => claims::list(&ctx)?,
-        Cmd::Status => status::run(&ctx)?,
+        Cmd::Status(j) => status::run(&ctx, j.json)?,
         Cmd::Tracker => tasks::tracker(&ctx)?,
         Cmd::Launch(a) => launch::launch(&ctx, &a)?,
         Cmd::Stop { worker } => launch::stop(&ctx, &worker)?,
@@ -129,6 +132,9 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::MainCheck => notes::main_check(&ctx)?,
         Cmd::Unfreeze => notes::unfreeze(&ctx)?,
         Cmd::Mode { value } => setup::mode(&ctx, value.as_deref())?,
+        Cmd::Wait { max_minutes } => wait::run(&ctx, max_minutes)?,
+        Cmd::Grant { kind, minutes } => println!("{}", guard::grant(&ctx, &kind, minutes, chrono::Local::now())?),
+        Cmd::Grants => print!("{}", guard::grants_text(&ctx, chrono::Local::now())?),
         Cmd::Budget => guards::budget(&ctx)?,
         Cmd::Heavy { command } => return guards::heavy(&ctx, &command),
         Cmd::Doctor(a) => setup::doctor(&ctx, &a)?,
@@ -194,10 +200,38 @@ mod tests {
             ][..],
             &["inbox", "list", "--for", "ava"],
             &["status"],
+            &["status", "--json"],
             &["mode"],
+            &["grants"],
             &["claim", "a.txt", "--worker", "ava"],
         ] {
             assert!(refuse_for_workers(&parse(a), Some("ava")).is_ok(), "{a:?}");
         }
+    }
+
+    #[test]
+    fn r18a_mode_founder_wait_and_grant_parse_and_stay_off_workers() {
+        for a in [
+            &["mode", "founder"][..],
+            &["wait"],
+            &["grant", "deploy"],
+            &["grant", "restart", "--minutes", "5"],
+        ] {
+            assert!(refuse_for_workers(&parse(a), Some("ava")).is_err(), "{a:?}");
+            assert!(refuse_for_workers(&parse(a), None).is_ok(), "{a:?}");
+        }
+        assert!(matches!(parse(&["wait"]), Cmd::Wait { max_minutes: 9 }));
+        assert!(matches!(
+            parse(&["wait", "--max-minutes", "1"]),
+            Cmd::Wait { max_minutes: 1 }
+        ));
+        let from = |a: &[&str]| Cli::try_parse_from(std::iter::once("crewhall").chain(a.iter().copied()));
+        assert!(from(&["wait", "--max-minutes", "10"]).is_err(), "at most 9 minutes");
+        assert!(from(&["wait", "--max-minutes", "0"]).is_err());
+        assert!(matches!(parse(&["grant", "deploy"]), Cmd::Grant { minutes: 120, .. }));
+        assert!(matches!(
+            parse(&["status", "--json"]),
+            Cmd::Status(cli::JsonFlag { json: true })
+        ));
     }
 }
