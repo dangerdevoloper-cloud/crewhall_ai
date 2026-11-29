@@ -24,6 +24,7 @@ mod status;
 mod store;
 mod tasks;
 mod telegram;
+mod transcript;
 mod wait;
 mod web;
 

@@ -22,9 +22,6 @@ use crate::launch::Tools;
 use crate::model::{ConductorSession, GateResult, Message, MessageKind};
 use crate::{brief, core, crew, gate, launch, report, store, tasks};
 
-#[path = "transcript.rs"]
-mod transcript;
-
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -382,7 +379,7 @@ fn conductor_feed(ctx: &Ctx, after: Option<&str>) -> Answer {
     let text = fs::read_to_string(&path).map_err(|e| internal(anyhow!("reading {}: {e}", path.display())))?;
     let c: ConductorSession =
         serde_json::from_str(&text).map_err(|e| internal(anyhow!("parsing {}: {e}", path.display())))?;
-    let feed = transcript::read_after(Path::new(&c.transcript), after).map_err(internal)?;
+    let feed = crate::transcript::read_after(Path::new(&c.transcript), after).map_err(internal)?;
     Ok(json!({ "entries": feed.entries, "next": feed.next, "reset": feed.reset, "session": c.session_id }))
 }
 
